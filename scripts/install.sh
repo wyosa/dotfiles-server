@@ -112,6 +112,7 @@ show_menu() {
    echo "  n) 🔔 Telegram alerts"
    echo "  t) 🕸️  Tailscale VPN"
    echo "  b) 💾 Backups (restic)"
+   echo "  k) 🔑 SSH key (GitHub, GitLab, Gitea, Tangled, servers)"
    echo "  c) 🔍 Check everything (no changes)"
    echo "  q) Quit"
    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -137,6 +138,7 @@ menu() {
          n|N) run_steps alerts || true ;;
          t|T) run_steps tailscale || true ;;
          b|B) run_steps backup || true ;;
+         k|K) bash "$SCRIPT_DIR/ssh-key.sh" || true ;;
          c|C) run_steps --check "${STEPS[@]}" || true ;;
          q|Q) echo "👋 Bye!"; exit 0 ;;
          *) warn "Invalid option" ;;

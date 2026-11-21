@@ -20,6 +20,7 @@ bash scripts/install.sh                          # menu
 bash scripts/install.sh --all --yes              # full install, no questions
 bash scripts/install.sh --only docker,firewall   # selected steps
 bash scripts/install.sh --check                  # verify, change nothing
+bash scripts/ssh-key.sh github                   # SSH key for GitHub, GitLab, Gitea, Tangled, servers
 ```
 
 Run as a normal user — the scripts use `sudo`. Preset answers in `server.env`,
