@@ -12,17 +12,17 @@ SECURITY_STEPS=(ssh firewall fail2ban upgrades)
 
 step_script() {
    case "$1" in
-      dotfiles)  echo dotfiles.sh ;;
-      packages)  echo packages.sh ;;
-      system)    echo system.sh ;;
-      docker)    echo services/docker.sh ;;
-      ssh)       echo services/sshd.sh ;;
-      firewall)  echo services/firewall.sh ;;
-      fail2ban)  echo services/fail2ban.sh ;;
-      upgrades)  echo services/unattended-upgrades.sh ;;
-      alerts)    echo services/alerts.sh ;;
+      dotfiles) echo dotfiles.sh ;;
+      packages) echo packages.sh ;;
+      system) echo system.sh ;;
+      docker) echo services/docker.sh ;;
+      ssh) echo services/sshd.sh ;;
+      firewall) echo services/firewall.sh ;;
+      fail2ban) echo services/fail2ban.sh ;;
+      upgrades) echo services/unattended-upgrades.sh ;;
+      alerts) echo services/alerts.sh ;;
       tailscale) echo services/tailscale.sh ;;
-      backup)    echo services/backup.sh ;;
+      backup) echo services/backup.sh ;;
       *) return 1 ;;
    esac
 }
@@ -134,13 +134,16 @@ menu() {
          7) run_steps fail2ban || true ;;
          8) run_steps upgrades || true ;;
          9) run_steps "${SECURITY_STEPS[@]}" || true ;;
-         a|A) run_steps "${FULL_STEPS[@]}" || true ;;
-         n|N) run_steps alerts || true ;;
-         t|T) run_steps tailscale || true ;;
-         b|B) run_steps backup || true ;;
-         k|K) bash "$SCRIPT_DIR/ssh-key.sh" || true ;;
-         c|C) run_steps --check "${STEPS[@]}" || true ;;
-         q|Q) echo "👋 Bye!"; exit 0 ;;
+         a | A) run_steps "${FULL_STEPS[@]}" || true ;;
+         n | N) run_steps alerts || true ;;
+         t | T) run_steps tailscale || true ;;
+         b | B) run_steps backup || true ;;
+         k | K) bash "$SCRIPT_DIR/ssh-key.sh" || true ;;
+         c | C) run_steps --check "${STEPS[@]}" || true ;;
+         q | Q)
+            echo "👋 Bye!"
+            exit 0
+            ;;
          *) warn "Invalid option" ;;
       esac
    done
@@ -156,22 +159,38 @@ while [ $# -gt 0 ]; do
          only=all
          ;;
       --only)
-         [ -n "${2:-}" ] || { err "--only needs a list of steps"; exit 2; }
+         [ -n "${2:-}" ] || {
+            err "--only needs a list of steps"
+            exit 2
+         }
          [ "$mode" = check ] || mode=install
          only=$2
          shift
          ;;
       --check) mode=check ;;
-      -y|--yes) NONINTERACTIVE=1 ;;
+      -y | --yes) NONINTERACTIVE=1 ;;
       --config)
-         [ -n "${2:-}" ] || { err "--config needs a file"; exit 2; }
+         [ -n "${2:-}" ] || {
+            err "--config needs a file"
+            exit 2
+         }
          DFS_CONFIG=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
          export DFS_CONFIG
          shift
          ;;
-      --list) printf '%s\n' "${STEPS[@]}"; exit 0 ;;
-      -h|--help) usage; exit 0 ;;
-      *) err "Unknown option: $1"; usage; exit 2 ;;
+      --list)
+         printf '%s\n' "${STEPS[@]}"
+         exit 0
+         ;;
+      -h | --help)
+         usage
+         exit 0
+         ;;
+      *)
+         err "Unknown option: $1"
+         usage
+         exit 2
+         ;;
    esac
    shift
 done
@@ -180,7 +199,10 @@ require_supported_os
 load_config
 
 if [ "$(id -u)" -ne 0 ]; then
-   command -v sudo >/dev/null || { err "sudo is not installed — run as root or install sudo"; exit 1; }
+   command -v sudo >/dev/null || {
+      err "sudo is not installed — run as root or install sudo"
+      exit 1
+   }
    sudo -v
 fi
 

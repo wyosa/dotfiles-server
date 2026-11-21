@@ -37,13 +37,16 @@ type daemon struct {
 	backupWatching bool
 
 	checkErrs map[string]string // last logged error per check (monitor goroutine only)
+
+	pinger   *pinger       // HC_PING_URL heartbeat; nil when off
+	dotfiles dotfilesState // DFS_REPO update check
 }
 
 func newDaemon(cfg *Config) *daemon {
 	tg := newTelegram(cfg)
 	ui := *tg
 	ui.maxWait = handlerMaxWait
-	return &daemon{cfg: cfg, tg: tg, ui: &ui, pending: newPendingStore(), store: loadStore(cfg.StateDir)}
+	return &daemon{cfg: cfg, tg: tg, ui: &ui, pending: newPendingStore(), store: loadStore(cfg.StateDir), pinger: newPinger(cfg.PingURL)}
 }
 
 // Problem is an active alert condition, identified by Key.
@@ -143,10 +146,15 @@ func diffState(st alertState, results []checkResult) (alerts, resolved []Problem
 func alertItems(alerts, resolved []Problem) []string {
 	items := make([]string, 0, len(alerts)+len(resolved))
 	for _, p := range alerts {
-		items = append(items, p.Alert)
+		if p.Alert != "" {
+			items = append(items, p.Alert)
+		}
 	}
+	// Some problems clear silently (empty Resolved).
 	for _, p := range resolved {
-		items = append(items, p.Resolved)
+		if p.Resolved != "" {
+			items = append(items, p.Resolved)
+		}
 	}
 	return items
 }
@@ -178,20 +186,38 @@ func (d *daemon) checks() []check {
 	if d.cfg.Docker {
 		cs = append(cs, check{"docker", "docker:", d.checkDocker})
 	}
+	if d.cfg.BackupAge > 0 {
+		cs = append(cs, check{"backup age", "backup:", d.checkBackupAge})
+	}
+	if d.cfg.DotfilesUpdates && d.cfg.DFSRepo != "" {
+		cs = append(cs, check{"dotfiles updates", "dotfiles:", d.checkDotfiles})
+	}
 	return cs
 }
 
+// monitorLoop runs the checks every CHECK_INTERVAL; the heartbeat ping
+// follows each round, so it stops when the monitor hangs.
 func (d *daemon) monitorLoop(ctx context.Context) {
 	d.sendStartup(ctx)
-	checks := d.checks()
-	if len(checks) == 0 || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
-	state := d.loadAlertState()
+	d.pingAlive(ctx)
+	checks := d.checks()
+	if len(checks) == 0 && d.pinger == nil {
+		return
+	}
+	var state alertState
+	if len(checks) > 0 {
+		state = d.loadAlertState()
+	}
 	ticker := time.NewTicker(d.cfg.Interval)
 	defer ticker.Stop()
 	for {
-		state = d.runChecks(ctx, checks, state)
+		if len(checks) > 0 {
+			state = d.runChecks(ctx, checks, state)
+		}
+		d.pingAlive(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -215,8 +241,8 @@ func (d *daemon) runChecks(ctx context.Context, checks []check, st alertState) a
 		results = append(results, checkResult{prefix: c.prefix, problems: out.problems, resolved: out.resolved, err: err})
 	}
 	alerts, resolved, next := diffState(st, results)
-	if len(alerts) > 0 || len(resolved) > 0 {
-		if err := d.postAlert(ctx, alertItems(alerts, resolved)...); err != nil {
+	if items := alertItems(alerts, resolved); len(items) > 0 {
+		if err := d.postAlert(ctx, items...); err != nil {
 			log.Printf("send alerts: %v", err)
 			return st
 		}
@@ -296,6 +322,9 @@ func (d *daemon) flushPendingAlerts(ctx context.Context) {
 
 // logCheckError logs a check error only when it changes, to avoid log spam.
 func (d *daemon) logCheckError(name string, err error) {
+	if errors.Is(err, errNoResultYet) {
+		return
+	}
 	if d.checkErrs == nil {
 		d.checkErrs = map[string]string{}
 	}

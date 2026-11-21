@@ -28,10 +28,41 @@ Re-running it with a wrong password changes nothing.
 keeps 7 daily, 4 weekly and 6 monthly snapshots. Paths default to
 `/etc /home /root /srv /opt`.
 
-Executables in `/etc/restic/hooks.d/` run before each backup, in name order —
-e.g. a database dump into a backed-up path. Exclusions: `/etc/restic/excludes`.
+`server-backup-verify.timer` reads back 5 % of the stored data on the 1st of
+every month (`BACKUP_CHECK_SUBSET`, a different part each time), so damaged
+or missing data shows up before you need it.
 
-A failed backup sends a Telegram alert when the [bot](telegram-bot.md) is set up.
+Runs never overlap: the timer, the bot's "Run now" and the monthly check
+wait for each other.
+
+## Databases in Docker
+
+Copying the files of a running database gives a broken copy. Before each
+backup, `/etc/restic/hooks.d/10-docker-databases` dumps every running
+container that has `pg_dumpall`, `mysqldump`/`mariadb-dump` or `mongodump`
+inside, with the credentials from its own environment (`POSTGRES_USER`,
+`MARIADB_ROOT_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME`…), into
+`/var/backups/server-backup/docker/` — always backed up, mode 700.
+
+- skip a container: label `dotfiles-server.backup=false`
+- restore: `gunzip -c app-db-1.postgres.sql.gz | docker exec -i app-db-1 psql -U postgres`
+- dumps take space on the system disk; `DOCKER_DB_DUMPS=0` turns the hook off
+
+Other executables in `/etc/restic/hooks.d/` run too, in name order. A failing
+hook doesn't stop the backup, but the run counts as failed. Exclusions:
+`/etc/restic/excludes`.
+
+## Alerts
+
+With the [bot](telegram-bot.md): a failed backup, and a backup that is
+overdue — no successful run for 26 h (`ALERT_BACKUP_AGE`), even if the
+timer never fired.
+
+Neither helps if the whole server is gone. For that, create a check on
+[healthchecks.io](https://healthchecks.io) (period 1 day, grace 2 h), connect
+its Telegram integration and set `HC_BACKUP_URL` to the ping URL: each run
+pings start, success or failure, and healthchecks alerts when a day passes
+without a success.
 
 ## Commands
 
@@ -40,6 +71,7 @@ sudo server-backup                                  # back up now
 sudo server-backup snapshots                        # list snapshots
 sudo server-backup restore latest --target /tmp/r   # restore
 sudo server-backup check                            # verify the repository
+sudo server-backup verify                           # …and read back 5 % of the data
 journalctl -u server-backup                         # logs
 ```
 
@@ -49,5 +81,6 @@ journalctl -u server-backup                         # logs
 
 `/etc/restic/env` (root, 600) — written by `backup.sh`; or preset in
 `server.env`: `RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, `BACKUP_PATHS`,
-`BACKUP_TIME`, `BACKUP_KEEP_DAILY` / `WEEKLY` / `MONTHLY`, plus `AWS_*` or
+`BACKUP_TIME`, `BACKUP_KEEP_DAILY` / `WEEKLY` / `MONTHLY`,
+`BACKUP_CHECK_SUBSET`, `HC_BACKUP_URL`, `DOCKER_DB_DUMPS`, plus `AWS_*` or
 `B2_*` keys for cloud storage.

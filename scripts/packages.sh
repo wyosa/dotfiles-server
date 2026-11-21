@@ -15,9 +15,12 @@ PACKAGES=(
    gnupg
    lsb-release
    # monitoring
+   procps
    htop
+   btop
    iotop
    ncdu
+   duf
    # network
    net-tools
    bind9-dnsutils
@@ -29,6 +32,14 @@ PACKAGES=(
    tree
    jq
    bash-completion
+   # search: fzf (Ctrl-R/Ctrl-T), ripgrep (rg), fd (fdfind), bat (batcat)
+   fzf
+   ripgrep
+   fd-find
+   bat
+   # ble.sh (scripts/dotfiles.sh): gawk, xz for its archive
+   gawk
+   xz-utils
    # asks for the hostname before reboot/shutdown over SSH
    molly-guard
    # build
@@ -46,7 +57,7 @@ install_task() {
    sudo bash "$setup"
    rm -f "$setup"
    # shellcheck disable=SC2034  # read by apt_install (common.sh)
-   DFS_APT_UPDATED=1  # the setup script has just run apt-get update
+   DFS_APT_UPDATED=1 # the setup script has just run apt-get update
    apt_install task
 }
 

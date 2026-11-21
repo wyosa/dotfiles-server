@@ -1,0 +1,95 @@
+# Developer tasks — https://taskfile.dev (Go Task v3). `task` lists them.
+version: '3'
+
+vars:
+  SHFMT_VERSION: v3.10.0
+  # shfmt from PATH, otherwise its Docker image. Settings come from
+  # .editorconfig: any shfmt flag would disable it.
+  SHFMT:
+    sh: command -v shfmt || echo "docker run --rm -u $(id -u):$(id -g) -v {{.ROOT_DIR}}:/mnt -w /mnt mvdan/shfmt:{{.SHFMT_VERSION}}"
+  # Shell files shfmt cannot find on its own (hidden, no shebang).
+  SH_EXTRA: .bashrc .bash_aliases .githooks
+  SMOKE_IMAGES: debian:12 debian:13 ubuntu:22.04 ubuntu:24.04
+
+tasks:
+  default:
+    desc: List tasks
+    silent: true
+    cmds:
+      - task --list
+
+  lint:
+    desc: 'bash -n, shellcheck, shfmt, gofmt, go vet — what CI runs'
+    vars:
+      SCRIPTS:
+        sh: '{{.SHFMT}} -f scripts .githooks | sort | tr "\n" " "'
+    cmds:
+      - for f in {{.SCRIPTS}} .bashrc .bash_aliases; do bash -n "$f"; done
+      - shellcheck -S warning {{.SCRIPTS}}
+      - shellcheck -s bash -S warning .bashrc .bash_aliases
+      - task: lint:go
+      - '{{.SHFMT}} -d scripts {{.SH_EXTRA}}'
+
+  lint:go:
+    internal: true
+    dir: alerts
+    cmds:
+      - |
+        out=$(gofmt -l .)
+        if [ -n "$out" ]; then echo "gofmt needed: $out (task fmt)"; exit 1; fi
+      - go vet ./...
+
+  fmt:
+    desc: Format shell (shfmt) and Go (gofmt) in place
+    cmds:
+      - '{{.SHFMT}} -w scripts {{.SH_EXTRA}}'
+      - gofmt -w alerts
+
+  test:
+    desc: Go tests of the Telegram bot
+    dir: alerts
+    cmds:
+      - go test ./...
+
+  smoke:
+    desc: 'CI smoke test in fresh containers: task smoke [IMAGE=debian:12]'
+    vars:
+      IMAGES: '{{.IMAGE | default .SMOKE_IMAGES}}'
+    cmds:
+      - for: { var: IMAGES }
+        cmd: |
+          echo "━━ {{.ITEM}}"
+          docker run --rm -v "{{.ROOT_DIR}}:/src:ro" {{.ITEM}} bash -euc '
+            apt-get update -qq && apt-get install -y -qq git >/dev/null
+            cp -a /src /root/.dotfiles-server
+            cd /root/.dotfiles-server && rm -rf server.env hosts
+            bash scripts/install.sh --only dotfiles,packages --yes
+            bash scripts/install.sh --check --only dotfiles,packages
+            cd "$(mktemp -d)"
+            git init -q && git -c user.name=ci -c user.email=ci@example.com commit -q --allow-empty -m init
+            git checkout -q -b smoke
+            bash -ic "type apti >/dev/null && echo LANG=\$LANG"
+            echo "✓ {{.ITEM}}"
+          '
+
+  hooks:
+    desc: Use the repository git hooks (pre-commit lint)
+    cmds:
+      - git config core.hooksPath .githooks
+      - echo "✓ core.hooksPath = .githooks (skip once with git commit --no-verify)"
+
+  deploy:
+    desc: 'Sync this checkout to HOST and run install.sh: task deploy HOST=web-1 [-- --all --yes]'
+    interactive: true
+    requires:
+      vars: [HOST]
+    cmds:
+      - bash scripts/deploy.sh "{{.HOST}}" -- {{.CLI_ARGS}}
+
+  check:
+    desc: 'install.sh --check on HOST, without syncing: task check HOST=web-1 [-- --only docker]'
+    interactive: true
+    requires:
+      vars: [HOST]
+    cmds:
+      - ssh -t "{{.HOST}}" 'bash -c "cd ~/.dotfiles-server && exec bash scripts/install.sh --check {{.CLI_ARGS}}"'

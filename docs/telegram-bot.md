@@ -52,11 +52,24 @@ in a group only the users in `TG_ADMINS`; `ALLOW_ACTIONS=0` turns them off.
 - SSH logins, failed services, reboot required
 - unhealthy or crash-looping containers
 - installed updates, failed backups, optionally every fail2ban ban
+- overdue backups — no successful run for `ALERT_BACKUP_AGE` (a timer that
+  never fired doesn't fail)
+- new commits for dotfiles-server (checked every 6 h, read-only) — `dfs update`
+- automatic reboots (`AUTO_REBOOT`), a minute before they happen
 - after a reboot: how long the server was down, and whether it was a
   planned reboot or a crash / power loss
 
 Each alert is sent once, with a follow-up when it clears; restarting the bot
 doesn't repeat them.
+
+## Dead man's switch
+
+The bot can't tell you that the server is down. Create a check on
+[healthchecks.io](https://healthchecks.io) (period 1 min, grace ~5 min),
+connect its Telegram integration and put the ping URL in `HC_PING_URL`: the
+bot pings after every round of checks, and when the pings stop, healthchecks
+alerts you. Any URL that expects a periodic GET works too (e.g. an Uptime Kuma
+push monitor).
 
 ## Charts
 
@@ -81,6 +94,10 @@ the service after editing.
 | `TG_COMMANDS` | `1` | answer commands (one server per bot) |
 | `MESSAGE_TTL` | `2m` | lifetime of bot replies, `0` = keep |
 | `ALERT_TTL` | `0` | lifetime of alerts, `0` = keep |
+| `HC_PING_URL` |  | dead man's switch ping URL, empty = off |
+| `ALERT_BACKUP_AGE` | `26h` | alert when the last successful backup is older, `0` = off |
+| `ALERT_DOTFILES_UPDATES` | `1` | alert on new dotfiles-server commits |
+| `DFS_REPO` |  | dotfiles-server checkout, written by `alerts.sh` |
 
 Use one bot per server: alerts don't name the server, and Telegram lets only
 one process answer a bot's commands.

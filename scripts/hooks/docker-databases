@@ -1,0 +1,64 @@
+#!/bin/bash
+# Managed by dotfiles-server (scripts/services/backup.sh).
+#
+# Runs before every backup (server-backup hook): dumps the databases of
+# running Docker containers — PostgreSQL, MySQL/MariaDB, MongoDB — into
+# /var/backups/server-backup/docker/<container>.*.gz. Copying the data files
+# of a running database gives a broken copy; a dump is consistent.
+#
+# Containers are recognized by the dump tool inside them, so exporters
+# and other images named "postgres-something" are skipped. Skip one on
+# purpose with the label dotfiles-server.backup=false.
+set -uo pipefail
+
+DIR=/var/backups/server-backup/docker
+KEEP_DAYS=30 # dumps of containers that are gone are removed after this
+
+command -v docker >/dev/null 2>&1 || exit 0
+docker info >/dev/null 2>&1 || exit 0
+
+install -d -m 700 "$DIR"
+failed=0
+
+# has CONTAINER COMMAND — the command exists inside the container
+has() { docker exec "$1" sh -c "command -v $2" >/dev/null 2>&1; }
+
+# dump NAME EXT COMMAND... — run COMMAND, gzip its output into DIR atomically
+dump() {
+   local name=$1 ext=$2 tmp
+   shift 2
+   tmp="$DIR/.$name.$ext.tmp"
+   if "$@" | gzip -c >"$tmp" && [ -s "$tmp" ]; then
+      mv "$tmp" "$DIR/$name.$ext"
+      echo "docker-databases: $name → $DIR/$name.$ext ($(du -h "$DIR/$name.$ext" | cut -f1))"
+   else
+      rm -f "$tmp"
+      echo "docker-databases: $name: dump failed" >&2
+      failed=1
+   fi
+}
+
+while read -r id name; do
+   [ -n "$id" ] || continue
+   [ "$(docker inspect -f '{{index .Config.Labels "dotfiles-server.backup"}}' "$id" 2>/dev/null)" = false ] && continue
+   # Credentials come from the container's own environment (official images).
+   if has "$id" pg_dumpall; then
+      dump "$name" postgres.sql.gz docker exec "$id" sh -c \
+         'PGPASSWORD="${POSTGRES_PASSWORD:-}" exec pg_dumpall --clean --if-exists -U "${POSTGRES_USER:-postgres}"'
+   elif has "$id" mariadb-dump || has "$id" mysqldump; then
+      dump "$name" mysql.sql.gz docker exec "$id" sh -c '
+         tool=mysqldump; command -v mariadb-dump >/dev/null && tool=mariadb-dump
+         MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}" \
+            exec $tool -uroot --all-databases --single-transaction --routines --events --triggers'
+   elif has "$id" mongodump; then
+      dump "$name" mongo.archive.gz docker exec "$id" sh -c '
+         if [ -n "${MONGO_INITDB_ROOT_USERNAME:-}" ]; then
+            exec mongodump --archive --quiet --authenticationDatabase admin \
+               -u "$MONGO_INITDB_ROOT_USERNAME" -p "${MONGO_INITDB_ROOT_PASSWORD:-}"
+         fi
+         exec mongodump --archive --quiet'
+   fi
+done < <(docker ps --format '{{.ID}} {{.Names}}')
+
+find "$DIR" -maxdepth 1 -type f -name '*.gz' -mtime +"$KEEP_DAYS" -delete
+exit "$failed"

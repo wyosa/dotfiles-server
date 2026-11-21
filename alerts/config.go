@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -42,6 +43,11 @@ type Config struct {
 	StateDir   string        // panel id, deletion schedule, spool
 	MessageTTL time.Duration // bot messages are deleted after this; 0 keeps them
 	AlertTTL   time.Duration // alerts are deleted after this; 0 keeps them
+
+	PingURL         string        // dead man's switch (healthchecks.io), pinged every check; "" = off
+	BackupAge       time.Duration // alert when the last successful backup is older; 0 = off
+	DotfilesUpdates bool          // alert on new upstream commits of DFSRepo
+	DFSRepo         string        // dotfiles-server checkout; "" = no update check
 }
 
 func configPath(flagValue string) string {
@@ -125,6 +131,12 @@ func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config
 	cfg.MetricsInterval = p.duration("METRICS_INTERVAL", time.Minute, time.Second)
 	cfg.MessageTTL = p.ttl("MESSAGE_TTL", 2*time.Minute)
 	cfg.AlertTTL = p.ttl("ALERT_TTL", 0)
+	cfg.PingURL = p.httpURL("HC_PING_URL")
+	cfg.BackupAge = p.offDuration("ALERT_BACKUP_AGE", 26*time.Hour, time.Hour)
+	cfg.DotfilesUpdates = p.bool("ALERT_DOTFILES_UPDATES", true)
+	if cfg.DFSRepo = strings.TrimSpace(get("DFS_REPO")); cfg.DFSRepo != "" && !filepath.IsAbs(cfg.DFSRepo) {
+		p.setErr("DFS_REPO", cfg.DFSRepo, "an absolute path")
+	}
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -246,11 +258,30 @@ func (p *valueParser) ids(key string) []int64 {
 
 // ttl parses a lifetime: a duration of at least 10s, or 0/off to keep forever.
 func (p *valueParser) ttl(key string, def time.Duration) time.Duration {
+	return p.offDuration(key, def, 10*time.Second)
+}
+
+// offDuration parses a duration of at least minimum, or 0/off (returns 0).
+func (p *valueParser) offDuration(key string, def, minimum time.Duration) time.Duration {
 	switch strings.ToLower(strings.TrimSpace(p.get(key))) {
 	case "0", "off", "no", "never":
 		return 0
 	}
-	return p.duration(key, def, 10*time.Second)
+	return p.duration(key, def, minimum)
+}
+
+// httpURL parses an optional http(s) URL; "" means not set.
+func (p *valueParser) httpURL(key string) string {
+	v := strings.TrimSpace(p.get(key))
+	if v == "" {
+		return ""
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		p.setErr(key, v, "an http(s) URL")
+		return ""
+	}
+	return v
 }
 
 func (p *valueParser) duration(key string, def, minimum time.Duration) time.Duration {

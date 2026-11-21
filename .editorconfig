@@ -1,0 +1,28 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[{*.go,go.mod}]
+indent_style = tab
+
+# Shell: shfmt reads these keys (`shfmt -d`, `task fmt`). Any shfmt flag on
+# the command line disables EditorConfig, so pass none. A glob with "/" is
+# anchored to this directory, so path globs get their own section.
+[{*.sh,*.bash,.bashrc,.bash_aliases}]
+indent_size = 3
+shell_variant = bash
+switch_case_indent = true
+
+[{scripts/bin/*,scripts/hooks/*,scripts/motd/*,.githooks/*}]
+indent_size = 3
+shell_variant = bash
+switch_case_indent = true

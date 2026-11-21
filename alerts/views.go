@@ -584,6 +584,9 @@ func (d *daemon) viewBackup(ctx context.Context, r viewReq) view {
 			lines = append(lines, "✗ last run: "+esc(p["Result"]))
 		}
 	}
+	if last, ok, err := readBackupStamp(backupStampFile); err == nil && ok {
+		lines = append(lines, backupAgeLine(last, time.Now(), d.cfg.BackupAge))
+	}
 	// --no-lock: listing must work while a prune holds the repository lock.
 	out, err := runCmdTimeout(ctx, 90*time.Second, backupBin, "snapshots", "--json", "--no-lock")
 	var snaps []snapshot

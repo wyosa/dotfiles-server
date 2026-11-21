@@ -126,7 +126,7 @@ apply() {
    {
       printf 'Include %s\n' "$MANAGED_CONFIG"
       sudo sed "\|^Include $MANAGED_CONFIG\$|d" "$MAIN_CONFIG"
-   } > "$temp_config"
+   } >"$temp_config"
    sudo install -m 600 "$temp_config" "$MAIN_CONFIG"
    sshd_prepare
    sudo /usr/sbin/sshd -t

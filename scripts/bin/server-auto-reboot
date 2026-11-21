@@ -1,0 +1,57 @@
+#!/bin/bash
+# Managed by dotfiles-server (scripts/services/unattended-upgrades.sh).
+#
+# server-auto-reboot.timer runs this daily at AUTO_REBOOT_TIME: when an
+# installed update needs a reboot (kernel, libc…), reboot. A backup, a
+# repository check or a package installation in progress is waited for
+# (up to 2 hours, then it tries again the next day).
+set -uo pipefail
+
+FLAG=/var/run/reboot-required
+WAIT_MINUTES=120
+
+[ -f "$FLAG" ] || exit 0
+
+# Prints what is busy; fails when nothing is.
+busy() {
+   local unit
+   for unit in server-backup.service server-backup-verify.service \
+      apt-daily.service apt-daily-upgrade.service; do
+      if systemctl is-active --quiet "$unit"; then
+         echo "$unit"
+         return 0
+      fi
+   done
+   # (not unattended-upgr: unattended-upgrade-shutdown always runs; real
+   # upgrade runs are apt-daily-upgrade.service above)
+   if pgrep -x 'apt|apt-get|aptitude|dpkg' >/dev/null 2>&1; then
+      echo "a package installation"
+      return 0
+   fi
+   return 1
+}
+
+waited=0
+while what=$(busy); do
+   if [ "$waited" -ge "$WAIT_MINUTES" ]; then
+      echo "server-auto-reboot: $what is still running after $WAIT_MINUTES min — trying again tomorrow"
+      exit 0
+   fi
+   [ "$waited" = 0 ] && echo "server-auto-reboot: waiting for $what"
+   sleep 60
+   waited=$((waited + 1))
+done
+# Still needed after the wait?
+[ -f "$FLAG" ] || exit 0
+
+pkgs=$(sort -u "$FLAG.pkgs" 2>/dev/null | head -n 5 | paste -sd' ' -)
+echo "server-auto-reboot: rebooting${pkgs:+ for $pkgs}"
+# Telegram (scripts/services/alerts.sh); "send" covers an older bot binary.
+if command -v server-alerts >/dev/null 2>&1; then
+   server-alerts event auto-reboot "pkgs=$pkgs" >/dev/null 2>&1 ||
+      server-alerts send "↯ Rebooting to finish updates${pkgs:+ ($pkgs)}" >/dev/null 2>&1 || true
+fi
+wall "Automatic reboot in 1 minute to finish updates${pkgs:+ ($pkgs)}" 2>/dev/null || true
+sleep 60
+# systemctl, not reboot: molly-guard would ask for the hostname.
+systemctl reboot

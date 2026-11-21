@@ -15,10 +15,18 @@ HOOKS="$CONF_DIR/hooks.d"
 WRAPPER=/usr/local/sbin/server-backup
 SERVICE=/etc/systemd/system/server-backup.service
 TIMER=/etc/systemd/system/server-backup.timer
+VERIFY_SERVICE=/etc/systemd/system/server-backup-verify.service
+VERIFY_TIMER=/etc/systemd/system/server-backup-verify.timer
+DB_HOOK="$HOOKS/10-docker-databases"
+STAMP=/var/lib/server-backup/last-success
 
 current() {
    sudo test -f "$CONF" || return 0
-   (set +u; . /dev/stdin; printf '%s' "${!1:-}") < <(sudo cat "$CONF")
+   (
+      set +u
+      . /dev/stdin
+      printf '%s' "${!1:-}"
+   ) < <(sudo cat "$CONF")
 }
 
 ask_password() {
@@ -65,8 +73,8 @@ render_config() {
    local key
    echo "# Managed by dotfiles-server (scripts/services/backup.sh)"
    for key in RESTIC_REPOSITORY RESTIC_PASSWORD BACKUP_PATHS BACKUP_TIME \
-              BACKUP_KEEP_DAILY BACKUP_KEEP_WEEKLY BACKUP_KEEP_MONTHLY \
-              AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY B2_ACCOUNT_ID B2_ACCOUNT_KEY; do
+      BACKUP_KEEP_DAILY BACKUP_KEEP_WEEKLY BACKUP_KEEP_MONTHLY BACKUP_CHECK_SUBSET \
+      HC_BACKUP_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY B2_ACCOUNT_ID B2_ACCOUNT_KEY; do
       if [ -n "${!key:-}" ]; then
          printf '%s=%q\n' "$key" "${!key}"
       fi
@@ -82,11 +90,11 @@ probe_repository() {
       return 0
    fi
    case "$out" in
-      *"wrong password"*|*"no key found"*)
+      *"wrong password"* | *"no key found"*)
          err "The repository exists, but this password does not open it — nothing was changed"
          return 1
          ;;
-      *"does not exist"*|*"Is there a repository at the following location"*)
+      *"does not exist"* | *"Is there a repository at the following location"*)
          echo missing
          ;;
       *)
@@ -109,7 +117,10 @@ confirm_local_repository() {
    if [ "$(stat -c %d "$dir")" = "$(stat -c %d /)" ]; then
       warn "$repo is on the system disk — if the backup disk is not mounted, mount it first."
       ask_yn BACKUP_ON_SYSTEM_DISK "   Create the repository there anyway?" n
-      [ "$BACKUP_ON_SYSTEM_DISK" = 1 ] || { err "Aborted — nothing was changed"; return 1; }
+      [ "$BACKUP_ON_SYSTEM_DISK" = 1 ] || {
+         err "Aborted — nothing was changed"
+         return 1
+      }
    fi
 }
 
@@ -152,14 +163,70 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+   # Monthly: read back a part of the stored data (server-backup verify).
+   sudo tee "$VERIFY_SERVICE" >/dev/null <<EOF
+# Managed by dotfiles-server
+[Unit]
+Description=Restic repository check (server-backup verify)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$WRAPPER verify
+Nice=10
+IOSchedulingClass=idle
+CacheDirectory=restic
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
+EOF
+   sudo tee "$VERIFY_TIMER" >/dev/null <<EOF
+# Managed by dotfiles-server
+[Unit]
+Description=Monthly restic repository check
+
+[Timer]
+OnCalendar=*-*-01 05:30:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
    sudo systemctl daemon-reload
-   sudo systemctl enable --now server-backup.timer >/dev/null 2>&1
+   sudo systemctl enable --now server-backup.timer server-backup-verify.timer >/dev/null 2>&1
+}
+
+# Hooks that come with the repo, refreshed on every run; DOCKER_DB_DUMPS=0
+# removes the database dump hook. Own hooks in hooks.d are left alone.
+install_hooks() {
+   if [ "${DOCKER_DB_DUMPS:-1}" = 0 ]; then
+      sudo rm -f "$DB_HOOK"
+      return 0
+   fi
+   sudo install -m 700 "$DFS_ROOT/scripts/hooks/docker-databases" "$DB_HOOK"
+   if command -v docker >/dev/null; then
+      echo "   🗄️  Databases in Docker containers are dumped before each backup ($DB_HOOK)"
+   fi
+}
+
+# Existing repositories: start the "last success" time from the newest
+# snapshot, so the overdue alert works before the next run.
+seed_stamp() {
+   local time
+   sudo test -f "$STAMP" && return 0
+   time=$(sudo "$WRAPPER" snapshots --latest 1 --json --no-lock 2>/dev/null |
+      jq -r 'map(.time) | max // empty' 2>/dev/null) || return 0
+   [ -n "$time" ] || return 0
+   time=$(date -d "$time" +%s 2>/dev/null) || return 0
+   sudo install -d -m 755 "$(dirname "$STAMP")"
+   echo "$time" | sudo tee "$STAMP" >/dev/null
 }
 
 apply() {
    local saved_repo candidate repo
    echo "💾 Backups (restic)"
-   apt_install restic
+   # curl: healthchecks pings; jq: reading snapshots
+   apt_install restic curl jq
 
    saved_repo=$(current RESTIC_REPOSITORY)
    echo "   Repository examples: /mnt/backup/restic · sftp:user@host:/srv/restic"
@@ -196,6 +263,14 @@ apply() {
    BACKUP_KEEP_DAILY=${BACKUP_KEEP_DAILY:-$(current BACKUP_KEEP_DAILY | grep . || echo 7)}
    BACKUP_KEEP_WEEKLY=${BACKUP_KEEP_WEEKLY:-$(current BACKUP_KEEP_WEEKLY | grep . || echo 4)}
    BACKUP_KEEP_MONTHLY=${BACKUP_KEEP_MONTHLY:-$(current BACKUP_KEEP_MONTHLY | grep . || echo 6)}
+   BACKUP_CHECK_SUBSET=${BACKUP_CHECK_SUBSET:-$(current BACKUP_CHECK_SUBSET | grep . || echo 5%)}
+   # Dead man's switch: healthchecks.io alerts when a day passes without a
+   # successful backup — even if the server itself is gone.
+   ask HC_BACKUP_URL "   healthchecks.io ping URL for backups (Enter to skip)" "$(current HC_BACKUP_URL)"
+   if [ -n "$HC_BACKUP_URL" ] && [[ ! "$HC_BACKUP_URL" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
+      err "Invalid HC_BACKUP_URL: $HC_BACKUP_URL"
+      return 1
+   fi
 
    candidate=$(umask 077 && mktemp)
    render_config >"$candidate"
@@ -212,6 +287,7 @@ apply() {
 
    sudo install -m 755 "$DFS_ROOT/scripts/bin/server-backup" "$WRAPPER"
    sudo install -d -m 700 "$HOOKS"
+   install_hooks
    if ! sudo test -f "$EXCLUDES"; then
       printf '%s\n' '/home/*/.cache' '/root/.cache' '**/node_modules' '**/.venv' |
          sudo tee "$EXCLUDES" >/dev/null
@@ -223,7 +299,12 @@ apply() {
       echo "   ✅ Repository opened with this password"
    fi
    install_units
+   seed_stamp
    echo "   ⏰ Daily at $BACKUP_TIME (±30m), keep ${BACKUP_KEEP_DAILY}d/${BACKUP_KEEP_WEEKLY}w/${BACKUP_KEEP_MONTHLY}m"
+   echo "   🔎 Monthly check reads back $BACKUP_CHECK_SUBSET of the data (server-backup-verify.timer)"
+   if [ -n "$HC_BACKUP_URL" ]; then
+      echo "   💓 healthchecks.io is pinged after each run"
+   fi
 
    ask_yn BACKUP_RUN_NOW "   Run the first backup now?" y
    if [ "$BACKUP_RUN_NOW" = 1 ]; then
@@ -267,6 +348,21 @@ verify() {
       pass "server-backup.timer is active ($(systemctl show server-backup.timer -p NextElapseUSecRealtime --value 2>/dev/null | grep . || echo 'next run scheduled'))"
    else
       fail "server-backup.timer is not active"
+   fi
+
+   if systemctl is-enabled --quiet server-backup-verify.timer 2>/dev/null; then
+      pass "monthly repository check: server-backup-verify.timer"
+   else
+      fail "server-backup-verify.timer is not enabled (re-run: bash scripts/services/backup.sh)"
+   fi
+
+   if sudo test -f "$STAMP"; then
+      pass "last successful backup: $(date -d "@$(sudo cat "$STAMP")" '+%F %H:%M' 2>/dev/null || echo unknown)"
+   fi
+   if [ -n "$(current HC_BACKUP_URL)" ]; then
+      pass "healthchecks.io ping is configured"
+   else
+      info "no healthchecks.io ping (HC_BACKUP_URL) — nobody notices if the server itself is gone"
    fi
 
    result=$(systemctl show server-backup.service -p Result --value 2>/dev/null || true)

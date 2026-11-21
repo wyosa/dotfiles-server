@@ -5,6 +5,61 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
 AUTOUPGRADE_FILE="/etc/apt/apt.conf.d/20auto-upgrades"
+REBOOT_BIN=/usr/local/sbin/server-auto-reboot
+REBOOT_SERVICE=/etc/systemd/system/server-auto-reboot.service
+REBOOT_TIMER=/etc/systemd/system/server-auto-reboot.timer
+
+# Our own reboot timer rather than unattended-upgrades' Automatic-Reboot:
+# it waits for a running backup, tells Telegram first, and never reboots
+# right after boot for a missed time (Persistent=false).
+setup_auto_reboot() {
+   local enabled=n saved
+   echo ""
+   systemctl is-enabled --quiet server-auto-reboot.timer 2>/dev/null && enabled=y
+   ask_yn AUTO_REBOOT "   Reboot automatically when an update needs it?" "$enabled"
+   if [ "$AUTO_REBOOT" != 1 ]; then
+      if [ -f "$REBOOT_TIMER" ]; then
+         sudo systemctl disable --now server-auto-reboot.timer >/dev/null 2>&1 || true
+         sudo rm -f "$REBOOT_TIMER" "$REBOOT_SERVICE" "$REBOOT_BIN"
+         sudo systemctl daemon-reload
+      fi
+      echo "   ⏭️  No automatic reboot — the bot and the login summary say when one is needed"
+      return 0
+   fi
+   saved=$(sed -n 's/^OnCalendar=\*-\*-\* \([0-9:]*\):00$/\1/p' "$REBOOT_TIMER" 2>/dev/null || true)
+   ask AUTO_REBOOT_TIME "   Reboot at (HH:MM, after the backup)" "${saved:-05:00}"
+   if [[ ! "$AUTO_REBOOT_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+      err "Invalid AUTO_REBOOT_TIME: $AUTO_REBOOT_TIME (HH:MM)"
+      return 1
+   fi
+   sudo install -m 755 "$DFS_ROOT/scripts/bin/server-auto-reboot" "$REBOOT_BIN"
+   sudo tee "$REBOOT_SERVICE" >/dev/null <<EOF
+# Managed by dotfiles-server (scripts/services/unattended-upgrades.sh)
+[Unit]
+Description=Reboot when an update needs it (server-auto-reboot)
+
+[Service]
+Type=oneshot
+ExecStart=$REBOOT_BIN
+# waits up to 2 h for a running backup or package installation
+TimeoutStartSec=3h
+EOF
+   sudo tee "$REBOOT_TIMER" >/dev/null <<EOF
+# Managed by dotfiles-server (scripts/services/unattended-upgrades.sh)
+[Unit]
+Description=Daily check: reboot when an update needs it
+
+[Timer]
+OnCalendar=*-*-* $AUTO_REBOOT_TIME:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now server-auto-reboot.timer >/dev/null 2>&1
+   echo "   ↯ Reboots at $AUTO_REBOOT_TIME when an update needs it (waits for a running backup)"
+}
 
 apply() {
    echo "🔄 Unattended upgrades"
@@ -21,13 +76,15 @@ EOF
    # The package's default template already has the correct per-OS origins
    # (Debian security needs label=Debian-Security, which a hand-written
    # "${ORIGIN}:${codename}-security" entry silently fails to match).
-   echo "   📄 $AUTOUPGRADE_FILE — daily security updates, no automatic reboot"
+   echo "   📄 $AUTOUPGRADE_FILE — daily security updates"
 
    # Some images ship the apt timers disabled or masked.
    sudo systemctl unmask apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
    sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
    sudo systemctl enable unattended-upgrades
    sudo systemctl restart unattended-upgrades
+
+   setup_auto_reboot
 }
 
 verify() {
@@ -64,6 +121,16 @@ verify() {
       pass "dry run succeeded"
    else
       fail "dry run failed (sudo unattended-upgrades --dry-run --debug)"
+   fi
+
+   if systemctl is-enabled --quiet server-auto-reboot.timer 2>/dev/null; then
+      if cmp -s "$REBOOT_BIN" "$DFS_ROOT/scripts/bin/server-auto-reboot"; then
+         pass "automatic reboot at $(sed -n 's/^OnCalendar=\*-\*-\* \([0-9:]*\):00$/\1/p' "$REBOOT_TIMER") when an update needs it"
+      else
+         fail "$REBOOT_BIN differs from the repo (re-run: bash scripts/services/unattended-upgrades.sh)"
+      fi
+   else
+      info "no automatic reboot (AUTO_REBOOT=1 enables it)"
    fi
 
    if [ -f /var/run/reboot-required ]; then

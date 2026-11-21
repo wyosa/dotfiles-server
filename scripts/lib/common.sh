@@ -22,10 +22,10 @@ else
    RED='' GREEN='' YELLOW='' CYAN='' BOLD='' NC=''
 fi
 
-info()  { echo -e "${CYAN}ℹ️  $1${NC}"; }
-ok()    { echo -e "${GREEN}✅ $1${NC}"; }
-warn()  { echo -e "${YELLOW}⚠️  $1${NC}"; }
-err()   { echo -e "${RED}❌ $1${NC}" >&2; }
+info() { echo -e "${CYAN}ℹ️  $1${NC}"; }
+ok() { echo -e "${GREEN}✅ $1${NC}"; }
+warn() { echo -e "${YELLOW}⚠️  $1${NC}"; }
+err() { echo -e "${RED}❌ $1${NC}" >&2; }
 
 section() {
    echo ""
@@ -62,8 +62,14 @@ fi
 CHECKS_PASSED=0
 CHECKS_FAILED=0
 
-pass() { echo "   ✅ $1"; ((++CHECKS_PASSED)); }
-fail() { echo "   ❌ $1"; ((++CHECKS_FAILED)); }
+pass() {
+   echo "   ✅ $1"
+   ((++CHECKS_PASSED))
+}
+fail() {
+   echo "   ❌ $1"
+   ((++CHECKS_FAILED))
+}
 
 check_summary() {
    echo ""
@@ -111,8 +117,14 @@ load_config() {
       val=${BASH_REMATCH[2]}
       [ -n "${!key+x}" ] && continue
       case "$val" in
-         \"*) val=${val#\"}; val=${val%%\"*} ;;
-         \'*) val=${val#\'}; val=${val%%\'*} ;;
+         \"*)
+            val=${val#\"}
+            val=${val%%\"*}
+            ;;
+         \'*)
+            val=${val#\'}
+            val=${val%%\'*}
+            ;;
          *)
             val=${val%%[[:space:]]#*}
             val=${val%"${val##*[![:space:]]}"}
@@ -120,7 +132,7 @@ load_config() {
       esac
       printf -v "$key" '%s' "$val"
       export "${key?}"
-   done < "$file"
+   done <"$file"
 }
 
 # ask VAR "Question" [default]
@@ -166,7 +178,7 @@ ask_yn() {
       __answer=${__answer:-$__default}
    fi
    case "${__answer,,}" in
-      1|y|yes|true|on) printf -v "$__var" 1 ;;
+      1 | y | yes | true | on) printf -v "$__var" 1 ;;
       *) printf -v "$__var" 0 ;;
    esac
 }
@@ -182,8 +194,8 @@ run_main() {
    for arg in "$@"; do
       case "$arg" in
          --check) DFS_MODE=check ;;
-         -y|--yes) NONINTERACTIVE=1 ;;
-         -h|--help)
+         -y | --yes) NONINTERACTIVE=1 ;;
+         -h | --help)
             echo "Usage: $(basename "$0") [--check] [--yes]"
             exit 0
             ;;
@@ -252,8 +264,10 @@ ssh_ports() {
    config=$(sudo /usr/sbin/sshd -T) || return 1
    session_port=$(printf '%s\n' "${SSH_CONNECTION:-}" | awk '{print $4}')
    # "port N" lines plus ports from "listenaddress host:port" ([::]:22, 0.0.0.0:2222)
-   { printf '%s\n' "$config" | awk '$1 == "port" {print $2} $1 == "listenaddress" {n = split($2, a, ":"); print a[n]}'
-     printf '%s\n' "$session_port"; } |
+   {
+      printf '%s\n' "$config" | awk '$1 == "port" {print $2} $1 == "listenaddress" {n = split($2, a, ":"); print a[n]}'
+      printf '%s\n' "$session_port"
+   } |
       awk '/^[0-9]+$/ && $1 > 0 && $1 < 65536 && !seen[$1]++ {print $1}'
 }
 
@@ -323,7 +337,7 @@ detect_os() {
 require_supported_os() {
    detect_os
    case "$OS_ID" in
-      ubuntu|debian) ;;
+      ubuntu | debian) ;;
       *)
          err "Unsupported OS: $OS_ID (only Ubuntu/Debian supported)"
          exit 1

@@ -1,6 +1,7 @@
 // Command server-alerts is a small Telegram bot for a Linux server: it sends
-// alerts (disk, failed units, reboot required, Docker, SSH logins), answers
-// /status-style commands and reports unattended-upgrades runs.
+// alerts (disk, failed units, reboot required, Docker, SSH logins, overdue
+// backups, dotfiles-server updates), answers /status-style commands, reports
+// unattended-upgrades runs and pings a dead man's switch (HC_PING_URL).
 package main
 
 import (
@@ -18,7 +19,7 @@ import (
 	"time"
 )
 
-var version = "1.0.0"
+var version = "1.1.0"
 
 const usageText = `server-alerts — Telegram alerts and status bot for a Linux server
 

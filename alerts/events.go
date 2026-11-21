@@ -18,6 +18,7 @@ import (
 //
 //	server-alerts event ban ip=203.0.113.50 jail=sshd failures=3
 //	server-alerts event backup-failed detail="exit code 1"
+//	server-alerts event auto-reboot pkgs="linux-image-6.8.0-50-generic"
 
 const eventUsage = `Usage: server-alerts event [-config PATH] <kind> [key=value ...]
 
@@ -26,6 +27,8 @@ Kinds:
                  ⊘ IP blocked after failed logins
   backup-failed  [detail=<text>]
                  ✗ Backup failed
+  auto-reboot    [pkgs=<packages>]
+                 ↯ Rebooting to finish updates
 `
 
 var jailRe = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,64}$`)
@@ -38,6 +41,7 @@ type eventKind struct {
 var eventKinds = map[string]eventKind{
 	"ban":           {keys: []string{"ip", "jail", "failures"}, render: renderBanEvent},
 	"backup-failed": {keys: []string{"detail"}, render: renderBackupFailedEvent},
+	"auto-reboot":   {keys: []string{"pkgs"}, render: renderAutoRebootEvent},
 }
 
 func renderBanEvent(v map[string]string) (string, error) {
@@ -61,6 +65,12 @@ func renderBanEvent(v map[string]string) (string, error) {
 		}
 	}
 	return alert("⊘", "IP blocked after failed logins", strings.Join(parts, " · ")), nil
+}
+
+// renderAutoRebootEvent: sent by server-auto-reboot a minute before it
+// reboots; the startup message then reports the server back online.
+func renderAutoRebootEvent(v map[string]string) (string, error) {
+	return alert("↯", "Rebooting to finish updates", "back in a few minutes", clip(strings.TrimSpace(v["pkgs"]), 120)), nil
 }
 
 func renderBackupFailedEvent(v map[string]string) (string, error) {

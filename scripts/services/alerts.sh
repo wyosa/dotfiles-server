@@ -142,6 +142,10 @@ ALLOW_ACTIONS=$ALLOW_ACTIONS
 TG_ADMINS=$TG_ADMINS
 MESSAGE_TTL=$MESSAGE_TTL
 ALERT_TTL=$ALERT_TTL
+HC_PING_URL=$HC_PING_URL
+ALERT_BACKUP_AGE=$(keep ALERT_BACKUP_AGE 26h)
+ALERT_DOTFILES_UPDATES=$(keep ALERT_DOTFILES_UPDATES 1)
+DFS_REPO=$DFS_ROOT
 EOF
    # Self-hosted Bot API server (https://github.com/tdlib/telegram-bot-api)
    if [ -n "$(keep TG_API_URL "")" ]; then
@@ -198,13 +202,13 @@ apply() {
 
    ask_token
    ask_chat
-   ask_yn ALERT_SSH_LOGIN "   Alert on every SSH login?" "$( [ "$(current ALERT_SSH_LOGIN)" = 0 ] && echo n || echo y)"
-   ask_yn ALERT_FAIL2BAN "   Alert on every fail2ban ban (noisy on public servers)?" "$( [ "$(current ALERT_FAIL2BAN)" = 1 ] && echo y || echo n)"
+   ask_yn ALERT_SSH_LOGIN "   Alert on every SSH login?" "$([ "$(current ALERT_SSH_LOGIN)" = 0 ] && echo n || echo y)"
+   ask_yn ALERT_FAIL2BAN "   Alert on every fail2ban ban (noisy on public servers)?" "$([ "$(current ALERT_FAIL2BAN)" = 1 ] && echo y || echo n)"
    # Only one process may poll a bot: with one bot for several servers,
    # answer commands on one of them only.
-   ask_yn TG_COMMANDS "   Answer bot commands (/status, /bans…) from this server? (one server per bot)" "$( [ "$(current TG_COMMANDS)" = 0 ] && echo n || echo y)"
+   ask_yn TG_COMMANDS "   Answer bot commands (/status, /bans…) from this server? (one server per bot)" "$([ "$(current TG_COMMANDS)" = 0 ] && echo n || echo y)"
    if [ "$TG_COMMANDS" = 1 ]; then
-      ask_yn ALLOW_ACTIONS "   Allow actions from Telegram (reboot, restart services/containers, updates, backups)?" "$( [ "$(current ALLOW_ACTIONS)" = 0 ] && echo n || echo y)"
+      ask_yn ALLOW_ACTIONS "   Allow actions from Telegram (reboot, restart services/containers, updates, backups)?" "$([ "$(current ALLOW_ACTIONS)" = 0 ] && echo n || echo y)"
       # In a private chat the chat owner is the admin; groups need explicit user ids.
       if [ "$ALLOW_ACTIONS" = 1 ] && [ "${chat#-}" != "$chat" ]; then
          ask TG_ADMINS "   Group chat: user ids allowed to run actions (comma-separated)" "$(current TG_ADMINS)"
@@ -220,6 +224,13 @@ apply() {
       err "Invalid TG_ADMINS: $TG_ADMINS (comma-separated numeric user ids)"
       return 1
    fi
+   # Dead man's switch: the bot pings every minute; healthchecks.io alerts
+   # (in Telegram too) when the pings stop — the server is down or offline.
+   ask HC_PING_URL "   healthchecks.io ping URL — alerts when this server goes down (Enter to skip)" "$(current HC_PING_URL)"
+   if [ -n "$HC_PING_URL" ] && [[ ! "$HC_PING_URL" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
+      err "Invalid HC_PING_URL: $HC_PING_URL"
+      return 1
+   fi
    ask ALERT_DISK_PERCENT "   Disk usage alert threshold, % (0 = off)" "$(current ALERT_DISK_PERCENT | grep . || echo 90)"
    if [[ ! "$ALERT_DISK_PERCENT" =~ ^[0-9]+$ ]] || [ "$ALERT_DISK_PERCENT" -gt 100 ]; then
       err "Invalid disk threshold: $ALERT_DISK_PERCENT"
@@ -227,6 +238,10 @@ apply() {
    fi
 
    local key
+   if ! valid_duration "$(keep ALERT_BACKUP_AGE 26h)"; then
+      err "Invalid ALERT_BACKUP_AGE: $(keep ALERT_BACKUP_AGE 26h) (e.g. 26h, 0 = off)"
+      return 1
+   fi
    for key in MESSAGE_TTL ALERT_TTL; do
       if ! valid_duration "${!key}"; then
          err "Invalid $key: ${!key} (e.g. 2m, 90s, 0 = off)"
@@ -291,6 +306,12 @@ verify() {
       pass "unattended-upgrades reports hooked"
    else
       fail "$APT_DROPIN is missing"
+   fi
+
+   if [ -n "$(current HC_PING_URL)" ]; then
+      pass "healthchecks.io heartbeat is configured"
+   else
+      info "no healthchecks.io heartbeat (HC_PING_URL) — nobody is told when the server is down"
    fi
 
    if [ "$(current ALERT_FAIL2BAN)" = 1 ]; then

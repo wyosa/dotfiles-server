@@ -2,6 +2,7 @@
 # Managed by dotfiles-server (scripts/services/backup.sh).
 #
 #   server-backup               back up BACKUP_PATHS and apply retention (the timer runs this)
+#   server-backup verify        read back a part of the data (BACKUP_CHECK_SUBSET, monthly timer)
 #   server-backup init          create the repository if it does not exist
 #   server-backup <restic args> any restic command with the config loaded, e.g.
 #                               snapshots · check · restore latest --target /tmp/restore
@@ -10,6 +11,13 @@ set -Eeuo pipefail
 CONF=/etc/restic/env
 EXCLUDES=/etc/restic/excludes
 HOOKS=/etc/restic/hooks.d
+# Hooks put database dumps here; it is always backed up.
+DUMPS=/var/backups/server-backup
+# Time of the last fully successful run (unix seconds): the bot alerts when
+# it gets old, the login summary shows it.
+STAMP_DIR=/var/lib/server-backup
+STAMP="$STAMP_DIR/last-success"
+LOCK=/run/lock/server-backup.lock
 
 if [ ! -r "$CONF" ]; then
    echo "server-backup: cannot read $CONF (run as root)" >&2
@@ -28,9 +36,45 @@ notify_failure() {
       server-alerts send "✗ Backup failed — journalctl -u server-backup" >/dev/null 2>&1 || true
 }
 
+# Dead man's switch (healthchecks.io): /start, success, /fail. When pings
+# stop coming, healthchecks alerts — even if this server is gone.
+hc_ping() {
+   [ -n "${HC_BACKUP_URL:-}" ] || return 0
+   curl -fsS -m 10 --retry 3 -o /dev/null "${HC_BACKUP_URL%/}${1:+/$1}" 2>/dev/null || true
+}
+
+# One run at a time: the timer, "Run now" in the bot and the monthly
+# verify would otherwise collide on the restic lock.
+take_lock() {
+   exec 9>"$LOCK"
+   if ! flock -n 9; then
+      echo "server-backup: another run is in progress — waiting for it" >&2
+      flock 9
+   fi
+}
+
+run_hooks() {
+   local hook failed=()
+   # Any executable here runs first, e.g. database dumps into $DUMPS (any
+   # name — run-parts would silently skip "dump.sh"). A failing hook does
+   # not stop the backup, but the run counts as failed.
+   for hook in "$HOOKS"/*; do
+      if [ -f "$hook" ] && [ -x "$hook" ]; then
+         echo "server-backup: hook $hook"
+         if ! "$hook"; then
+            echo "server-backup: hook $hook failed" >&2
+            failed+=("$(basename "$hook")")
+         fi
+      fi
+   done
+   HOOKS_FAILED="${failed[*]}"
+}
+
 run_backup() {
-   local paths=() path
-   for path in ${BACKUP_PATHS:-/etc}; do
+   local paths=() path rc=0
+   HOOKS_FAILED=""
+   run_hooks
+   for path in ${BACKUP_PATHS:-/etc} "$DUMPS"; do
       if [ -e "$path" ]; then
          paths+=("$path")
       fi
@@ -39,16 +83,6 @@ run_backup() {
       echo "server-backup: none of BACKUP_PATHS exist" >&2
       return 1
    fi
-
-   # Executables here run first, e.g. database dumps into a backed-up path
-   # (any name — run-parts would silently skip "dump.sh").
-   local hook rc=0
-   for hook in "$HOOKS"/*; do
-      if [ -f "$hook" ] && [ -x "$hook" ]; then
-         echo "server-backup: hook $hook"
-         "$hook"
-      fi
-   done
 
    # Exit 3: snapshot saved, but some files could not be read (they vanished
    # mid-backup, permissions) — still apply retention.
@@ -62,12 +96,29 @@ run_backup() {
       --keep-daily "${BACKUP_KEEP_DAILY:-7}" \
       --keep-weekly "${BACKUP_KEEP_WEEKLY:-4}" \
       --keep-monthly "${BACKUP_KEEP_MONTHLY:-6}"
+
+   if [ -n "$HOOKS_FAILED" ]; then
+      echo "server-backup: files are saved, but hooks failed: $HOOKS_FAILED" >&2
+      return 4
+   fi
+   mkdir -p "$STAMP_DIR"
+   date +%s >"$STAMP.tmp"
+   mv "$STAMP.tmp" "$STAMP"
 }
 
 case "${1:-run}" in
    run)
-      trap 'notify_failure "exit code $?"' ERR
+      take_lock
+      trap 'rc=$?; hc_ping fail; notify_failure "${HOOKS_FAILED:+hooks failed: $HOOKS_FAILED · }exit code $rc"' ERR
+      hc_ping start
       run_backup
+      hc_ping
+      ;;
+   verify)
+      # Reads back BACKUP_CHECK_SUBSET of the stored data (default 5%, a
+      # different part each time) — catches damaged or missing pack files.
+      take_lock
+      restic check --read-data-subset="${BACKUP_CHECK_SUBSET:-5%}"
       ;;
    init)
       # Create the repository only when restic says there is none — a wrong
@@ -76,11 +127,11 @@ case "${1:-run}" in
          echo "Repository already exists: $RESTIC_REPOSITORY"
       else
          case "$out" in
-            *"wrong password"*|*"no key found"*)
+            *"wrong password"* | *"no key found"*)
                echo "server-backup: wrong password for $RESTIC_REPOSITORY" >&2
                exit 12
                ;;
-            *"does not exist"*|*"Is there a repository at the following location"*)
+            *"does not exist"* | *"Is there a repository at the following location"*)
                restic init
                ;;
             *)

@@ -9,6 +9,12 @@ SYSCTL_FILE=/etc/sysctl.d/99-dotfiles-server.conf
 JOURNALD_FILE=/etc/systemd/journald.conf.d/99-dotfiles-server.conf
 CLOUD_INIT_FILE=/etc/cloud/cloud.cfg.d/99-dotfiles-server.cfg
 LOCALE=en_US.UTF-8
+MOTD_SCRIPT=/etc/update-motd.d/20-dotfiles-server
+# Distribution MOTD parts replaced by ours: banners, ads, help links,
+# sysinfo and update counts (ours shows them), Ubuntu Pro/ESM notices.
+MOTD_DISABLE=(00-header 10-help-text 10-uname 50-landscape-sysinfo 50-motd-news
+   60-unminimize 80-livepatch 85-fwupd 88-esm-announce 90-updates-available
+   91-contract-ua-esm-status 98-reboot-required)
 
 has_locale() { locale -a 2>/dev/null | grep -qix 'en_US\.utf-\?8'; }
 
@@ -92,12 +98,12 @@ create_swapfile() {
    sudo rm -f "$SWAP_FILE"
    echo "   Creating ${mb}M swap at $SWAP_FILE..."
    if ! { sudo fallocate -l "${mb}M" "$SWAP_FILE" && sudo chmod 600 "$SWAP_FILE" &&
-          sudo mkswap "$SWAP_FILE" >/dev/null && sudo swapon "$SWAP_FILE"; } 2>/dev/null; then
+      sudo mkswap "$SWAP_FILE" >/dev/null && sudo swapon "$SWAP_FILE"; } 2>/dev/null; then
       # Some filesystems reject fallocate'd swap files ("has holes").
       sudo rm -f "$SWAP_FILE"
       if ! { sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$mb" status=progress &&
-             sudo chmod 600 "$SWAP_FILE" && sudo mkswap "$SWAP_FILE" >/dev/null &&
-             sudo swapon "$SWAP_FILE"; }; then
+         sudo chmod 600 "$SWAP_FILE" && sudo mkswap "$SWAP_FILE" >/dev/null &&
+         sudo swapon "$SWAP_FILE"; }; then
          sudo rm -f "$SWAP_FILE"
          err "Could not create swap at $SWAP_FILE"
          return 1
@@ -153,7 +159,7 @@ setup_swap() {
       return 1
    fi
    if [ -f "$SWAP_FILE" ]; then
-      current_mb=$(( $(stat -c %s "$SWAP_FILE") / 1024 / 1024 ))
+      current_mb=$(($(stat -c %s "$SWAP_FILE") / 1024 / 1024))
    fi
    if [ "$current_mb" = "$mb" ] && swapon --show=NAME --noheadings | grep -qx "$SWAP_FILE" &&
       [ "$(swapon --show --noheadings | wc -l)" = 1 ]; then
@@ -161,7 +167,7 @@ setup_swap() {
       return 0
    fi
    # The old swap file is removed first, so its space counts as free.
-   free_mb=$(( $(df -Pm / | awk 'NR == 2 {print $4}') + current_mb ))
+   free_mb=$(($(df -Pm / | awk 'NR == 2 {print $4}') + current_mb))
    if [ "$free_mb" -lt $((mb + 512)) ]; then
       err "Not enough disk space for ${mb}M swap (${free_mb}M available on /)"
       return 1
@@ -244,6 +250,38 @@ setup_journald() {
    echo "   ✅ SystemMaxUse=$max"
 }
 
+# ── MOTD ───────────────────────────────────────────────────
+# One short summary on SSH login instead of the distribution's banners:
+# host, uptime, load, memory, disk, containers, last backup, updates and
+# problems (reboot required, failed units, full disks).
+setup_motd() {
+   local part
+   echo "👋 Login message (MOTD)"
+   ask_yn MOTD "   Replace the login message with a short server summary?" y
+   if [ "$MOTD" != 1 ]; then
+      echo "   ⏭️  Skipped"
+      return 0
+   fi
+   sudo install -d -m 755 /etc/update-motd.d
+   sudo install -m 755 "$DFS_ROOT/scripts/motd/20-dotfiles-server" "$MOTD_SCRIPT"
+   for part in "${MOTD_DISABLE[@]}"; do
+      if [ -x "/etc/update-motd.d/$part" ]; then
+         sudo chmod -x "/etc/update-motd.d/$part"
+      fi
+   done
+   # Debian's static license text; the original stays in /etc/motd.orig.
+   if [ -s /etc/motd ] && grep -q 'free software' /etc/motd; then
+      sudo cp -n /etc/motd /etc/motd.orig
+      sudo truncate -s 0 /etc/motd
+   fi
+   # Ubuntu fetches MOTD news (ads) in the background.
+   if [ -f /etc/default/motd-news ]; then
+      sudo sed -i 's/^ENABLED=.*/ENABLED=0/' /etc/default/motd-news
+      sudo systemctl disable --now motd-news.timer >/dev/null 2>&1 || true
+   fi
+   echo "   ✅ $MOTD_SCRIPT (preview: dfs motd)"
+}
+
 apply() {
    echo "⚙️  System configuration..."
    echo ""
@@ -258,6 +296,8 @@ apply() {
    setup_timesync
    echo ""
    setup_journald
+   echo ""
+   setup_motd
 }
 
 verify() {
@@ -300,6 +340,16 @@ verify() {
       pass "journald limit: $(awk -F= '/^SystemMaxUse=/{print $2}' "$JOURNALD_FILE") ($(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]?B?' | head -1) used)"
    else
       fail "journald size limit is not configured"
+   fi
+
+   if [ -x "$MOTD_SCRIPT" ]; then
+      if cmp -s "$MOTD_SCRIPT" "$DFS_ROOT/scripts/motd/20-dotfiles-server"; then
+         pass "login summary: $MOTD_SCRIPT"
+      else
+         fail "$MOTD_SCRIPT differs from the repo (re-run: bash scripts/system.sh)"
+      fi
+   else
+      info "login summary (MOTD) is not installed"
    fi
 
    check_summary

@@ -1,0 +1,85 @@
+#!/bin/bash
+# Lints what is being committed (the staged versions, not the working tree):
+# shell — bash -n, shellcheck, shfmt; Go — gofmt.
+# Enable once per clone: task hooks (git config core.hooksPath .githooks)
+# Skip once: git commit --no-verify
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+staged=()
+while IFS= read -r -d '' file; do
+   staged+=("$file")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+[ ${#staged[@]} -gt 0 ] || exit 0
+
+is_shell() {
+   case "$1" in
+      *.sh | *.bash | .bashrc | .bash_aliases) return 0 ;;
+      scripts/bin/* | scripts/hooks/* | scripts/motd/* | .githooks/*) ;;
+      *) return 1 ;;
+   esac
+   head -n 1 "$tmp/$1" 2>/dev/null | grep -qE '^#!.*[/ ](ba|da)?sh([[:space:]]|$)'
+}
+
+# Staged contents into a temp tree; .editorconfig carries the shfmt settings.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+git checkout-index --prefix="$tmp/" -- "${staged[@]}"
+git show :.editorconfig >"$tmp/.editorconfig" 2>/dev/null || true
+
+shell=() go=()
+for file in "${staged[@]}"; do
+   if is_shell "$file"; then
+      shell+=("$file")
+   elif [[ "$file" == *.go ]]; then
+      go+=("$file")
+   fi
+done
+
+failed=0
+fail() {
+   echo "✗ $1" >&2
+   failed=1
+}
+
+if [ ${#shell[@]} -gt 0 ]; then
+   cd "$tmp"
+   for file in "${shell[@]}"; do
+      bash -n "$file" || fail "bash -n: $file"
+   done
+   if command -v shellcheck >/dev/null; then
+      for file in "${shell[@]}"; do
+         if head -n 1 "$file" | grep -q '^#!'; then
+            shellcheck -S warning "$file" || fail "shellcheck: $file"
+         else
+            shellcheck -s bash -S warning "$file" || fail "shellcheck: $file"
+         fi
+      done
+   else
+      echo "• shellcheck not found — skipped (brew install shellcheck)" >&2
+   fi
+   if command -v shfmt >/dev/null; then
+      shfmt -d "${shell[@]}" || fail "shfmt: run 'task fmt' and stage the result"
+   else
+      echo "• shfmt not found — skipped (brew install shfmt)" >&2
+   fi
+   cd "$root"
+fi
+
+if [ ${#go[@]} -gt 0 ]; then
+   if ! command -v gofmt >/dev/null; then
+      echo "• gofmt not found — skipped" >&2
+   elif ! unformatted=$(cd "$tmp" && gofmt -l "${go[@]}"); then
+      fail "gofmt: syntax error (see above)"
+   elif [ -n "$unformatted" ]; then
+      fail "gofmt: $(echo "$unformatted" | paste -sd' ' -) — run 'task fmt'"
+   fi
+fi
+
+if [ "$failed" = 1 ]; then
+   echo "pre-commit: fix the above, or skip once with git commit --no-verify" >&2
+   exit 1
+fi
+echo "✓ pre-commit: ${#shell[@]} shell, ${#go[@]} Go file(s)"

@@ -6,3 +6,6 @@
 
 # local settings and secrets (see server.env.example)
 server.env
+
+# per-host settings for scripts/deploy.sh: hosts/<host>.env → server.env
+hosts/

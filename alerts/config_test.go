@@ -93,3 +93,50 @@ func TestLoadConfigInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigNewKeys(t *testing.T) {
+	cfg, err := loadConfigFrom("/nonexistent/config.env", envFrom(map[string]string{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PingURL != "" || cfg.BackupAge != 26*time.Hour || !cfg.DotfilesUpdates || cfg.DFSRepo != "" {
+		t.Errorf("defaults: ping %q, backup age %s, dotfiles %v, repo %q", cfg.PingURL, cfg.BackupAge, cfg.DotfilesUpdates, cfg.DFSRepo)
+	}
+
+	cfg, err = loadConfigFrom("/nonexistent/config.env", envFrom(map[string]string{
+		"HC_PING_URL":            "https://hc-ping.com/0b5e5d9e-1111-2222-3333-444455556666",
+		"ALERT_BACKUP_AGE":       "50h",
+		"ALERT_DOTFILES_UPDATES": "0",
+		"DFS_REPO":               "/home/me/.dotfiles-server",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PingURL != "https://hc-ping.com/0b5e5d9e-1111-2222-3333-444455556666" || cfg.BackupAge != 50*time.Hour ||
+		cfg.DotfilesUpdates || cfg.DFSRepo != "/home/me/.dotfiles-server" {
+		t.Errorf("values: %+v", cfg)
+	}
+
+	for _, off := range []string{"0", "off"} {
+		cfg, err = loadConfigFrom("/nonexistent/config.env", envFrom(map[string]string{"ALERT_BACKUP_AGE": off}))
+		if err != nil || cfg.BackupAge != 0 {
+			t.Errorf("ALERT_BACKUP_AGE=%s: %v, %s", off, err, cfg.BackupAge)
+		}
+	}
+}
+
+func TestLoadConfigNewKeysInvalid(t *testing.T) {
+	for _, env := range []map[string]string{
+		{"HC_PING_URL": "hc-ping.com/uuid"},
+		{"HC_PING_URL": "ftp://hc-ping.com/uuid"},
+		{"HC_PING_URL": "https://"},
+		{"ALERT_BACKUP_AGE": "30m"},
+		{"ALERT_BACKUP_AGE": "soon"},
+		{"ALERT_DOTFILES_UPDATES": "sometimes"},
+		{"DFS_REPO": "dotfiles-server"},
+	} {
+		if _, err := loadConfigFrom("/nonexistent/config.env", envFrom(env)); err == nil {
+			t.Errorf("%v: expected error", env)
+		}
+	}
+}

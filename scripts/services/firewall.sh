@@ -21,7 +21,10 @@ apply() {
 
    # Abort before changing policy if the SSH configuration cannot be read.
    ports=$(ssh_ports)
-   [ -n "$ports" ] || { err "Cannot determine SSH ports"; exit 1; }
+   [ -n "$ports" ] || {
+      err "Cannot determine SSH ports"
+      exit 1
+   }
 
    # Allow configured ports and the active session before enabling the firewall.
    # shellcheck disable=SC2086  # one port per word
@@ -116,7 +119,9 @@ verify() {
    echo ""
    echo "📋 Current rules:"
    sudo ufw status numbered | sed 's/^/   /'
-   echo "   Docker-published ports bypass UFW; bind them to 127.0.0.1 unless they must be public."
+   if command -v docker >/dev/null && ! sudo grep -qs '"ip": *"127.0.0.1"' /etc/docker/daemon.json; then
+      echo "   Docker-published ports bypass UFW — DOCKER_LOCAL_PORTS=1 (docker step) keeps them on 127.0.0.1."
+   fi
    check_summary
 }
 

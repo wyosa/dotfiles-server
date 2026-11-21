@@ -1,0 +1,177 @@
+#!/bin/bash
+# dfs — dotfiles-server on this server (linked to ~/.local/bin/dfs).
+#
+#   dfs update [--yes]     git pull, then re-apply the steps whose files changed
+#   dfs check [STEPS]      verify everything, or some steps: dfs check docker,ssh
+#   dfs install [ARGS]     scripts/install.sh with ARGS (no ARGS: the menu)
+#   dfs status             server status
+#   dfs motd               show the login summary again
+#   dfs root               print the repository path: cd "$(dfs root)"
+set -euo pipefail
+
+self=$(readlink -f "${BASH_SOURCE[0]}")
+. "$(dirname "$self")/../lib/common.sh" # sets DFS_ROOT
+
+INSTALL="$DFS_ROOT/scripts/install.sh"
+MOTD=/etc/update-motd.d/20-dotfiles-server
+# Same order as STEPS in scripts/install.sh.
+STEP_ORDER=(dotfiles packages system docker ssh firewall fail2ban upgrades alerts tailscale backup)
+
+comma_list() {
+   local IFS=,
+   echo "$*"
+}
+
+usage() {
+   sed -n '2,10s/^# \{0,1\}//p' "$self"
+}
+
+# step_for FILE — the install step that applies FILE (nothing for docs etc.).
+step_for() {
+   case "$1" in
+      scripts/dotfiles.sh | .bashrc | .bash_aliases | .gitconfig | .tmux.conf | .inputrc | .vimrc) echo dotfiles ;;
+      scripts/packages.sh) echo packages ;;
+      scripts/system.sh | scripts/motd/*) echo system ;;
+      scripts/services/docker.sh) echo docker ;;
+      scripts/services/sshd.sh) echo ssh ;;
+      scripts/services/firewall.sh) echo firewall ;;
+      scripts/services/fail2ban.sh) echo fail2ban ;;
+      scripts/services/unattended-upgrades.sh | scripts/bin/server-auto-reboot) echo upgrades ;;
+      alerts/*_test.go) ;;
+      scripts/services/alerts.sh | alerts/*) echo alerts ;;
+      scripts/services/tailscale.sh) echo tailscale ;;
+      scripts/services/backup.sh | scripts/bin/server-backup | scripts/hooks/*) echo backup ;;
+   esac
+}
+
+# installed STEP — whether STEP was set up on this server (no sudo needed).
+installed() {
+   case "$1" in
+      docker) command -v docker >/dev/null ;;
+      firewall) command -v ufw >/dev/null ;;
+      fail2ban) command -v fail2ban-client >/dev/null ;;
+      alerts) [ -f /etc/systemd/system/server-alerts.service ] ;;
+      tailscale) command -v tailscale >/dev/null ;;
+      backup) [ -f /etc/systemd/system/server-backup.service ] ;;
+      *) return 0 ;;
+   esac
+}
+
+cmd_update() {
+   local yes=0 arg old new branch file step steps=() wanted skipped=()
+   for arg in "$@"; do
+      case "$arg" in
+         -y | --yes) yes=1 ;;
+         *)
+            err "update: unknown option $arg"
+            exit 2
+            ;;
+      esac
+   done
+   cd "$DFS_ROOT"
+   git rev-parse --git-dir >/dev/null 2>&1 || {
+      err "$DFS_ROOT is not a git repository"
+      exit 1
+   }
+   branch=$(git symbolic-ref --short -q HEAD) || {
+      err "detached HEAD — check out a branch first"
+      exit 1
+   }
+   old=$(git rev-parse HEAD)
+   echo "📥 git pull ($branch)"
+   git pull --ff-only --quiet
+   new=$(git rev-parse HEAD)
+   if [ "$old" = "$new" ]; then
+      ok "Already up to date"
+      return 0
+   fi
+   echo ""
+   git --no-pager log --oneline --no-decorate "$old..$new" | sed 's/^/   /'
+   echo ""
+
+   wanted=" "
+   while IFS= read -r file; do
+      step=$(step_for "$file")
+      [ -n "$step" ] && wanted+="$step "
+   done < <(git diff --name-only "$old" "$new")
+   for step in "${STEP_ORDER[@]}"; do
+      [[ "$wanted" == *" $step "* ]] || continue
+      if installed "$step"; then
+         steps+=("$step")
+      else
+         skipped+=("$step")
+      fi
+   done
+   if [ ${#skipped[@]} -gt 0 ]; then
+      info "Not set up here, skipped: ${skipped[*]}"
+   fi
+   if [ ${#steps[@]} -eq 0 ]; then
+      ok "Nothing to re-apply"
+      return 0
+   fi
+
+   local list
+   list=$(comma_list "${steps[@]}")
+   if [ "$yes" = 1 ]; then
+      # Keep the current settings; don't start a backup as a side effect.
+      export BACKUP_RUN_NOW=0
+      exec bash "$INSTALL" --only "$list" --yes
+   fi
+   ask_yn APPLY "▶ Apply: ${steps[*]}?" y
+   if [ "$APPLY" != 1 ]; then
+      info "Later: dfs install --only $list"
+      return 0
+   fi
+   exec bash "$INSTALL" --only "$list"
+}
+
+cmd_check() {
+   local list
+   if [ $# -eq 0 ]; then
+      exec bash "$INSTALL" --check
+   fi
+   list=$(comma_list "$@")
+   exec bash "$INSTALL" --check --only "${list// /,}"
+}
+
+cmd_status() {
+   if command -v server-alerts >/dev/null; then
+      exec sudo server-alerts status
+   fi
+   echo "⌂ $(hostname) · up $(uptime -p | sed 's/^up //')"
+   echo ""
+   free -h
+   echo ""
+   df -h -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs
+   echo ""
+   systemctl --failed --no-legend --plain | grep . || echo "No failed units"
+}
+
+cmd_motd() {
+   if [ -x "$MOTD" ]; then
+      exec "$MOTD"
+   fi
+   err "$MOTD is not installed (dfs install --only system)"
+   exit 1
+}
+
+main() {
+   local cmd=${1:-help}
+   [ $# -gt 0 ] && shift
+   case "$cmd" in
+      update | up) cmd_update "$@" ;;
+      check) cmd_check "$@" ;;
+      install) exec bash "$INSTALL" "$@" ;;
+      status | st) cmd_status ;;
+      motd) cmd_motd ;;
+      root | cd) echo "$DFS_ROOT" ;;
+      help | -h | --help) usage ;;
+      *)
+         err "unknown command: $cmd"
+         usage >&2
+         exit 2
+         ;;
+   esac
+}
+
+main "$@"

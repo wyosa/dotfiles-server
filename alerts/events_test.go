@@ -13,6 +13,8 @@ func TestEventText(t *testing.T) {
 		"ban ip=203.0.113.50 jail= failures=":      "⊘ <b>IP blocked after failed logins</b>\n<code>203.0.113.50</code>",
 		"backup-failed":                            "✗ <b>Backup failed</b>\n<code>journalctl -u server-backup</code>",
 		"backup-failed detail=restic:_exit_<1>":    "✗ <b>Backup failed</b>\n<code>journalctl -u server-backup</code>\n<code>restic:_exit_&lt;1&gt;</code>",
+		"auto-reboot":                              "↯ <b>Rebooting to finish updates</b>\n<code>back in a few minutes</code>",
+		"auto-reboot pkgs=linux-image-6.8":         "↯ <b>Rebooting to finish updates</b>\n<code>back in a few minutes</code>\n<code>linux-image-6.8</code>",
 	}
 	for in, want := range cases {
 		got, err := eventText(strings.Fields(in))
@@ -21,7 +23,7 @@ func TestEventText(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"", "reboot", "ban", "ban ip=nope", "ban ip=1.2.3.4 port=22", "ban ip=1.2.3.4 failures=x",
-		"ban ip=1.2.3.4 jail=a;b", "backup-failed oops", "backup-failed ip=1.2.3.4"} {
+		"ban ip=1.2.3.4 jail=a;b", "backup-failed oops", "backup-failed ip=1.2.3.4", "auto-reboot detail=x"} {
 		if _, err := eventText(strings.Fields(bad)); err == nil {
 			t.Errorf("%q accepted", bad)
 		}

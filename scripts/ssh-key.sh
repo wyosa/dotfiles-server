@@ -41,15 +41,15 @@ service_kind() {
       *github*) echo github ;;
       *gitlab*) echo gitlab ;;
       *bitbucket*) echo bitbucket ;;
-      *gitea*|*forgejo*|*codeberg*) echo gitea ;;
+      *gitea* | *forgejo* | *codeberg*) echo gitea ;;
       *tangled*) echo tangled ;;
       *)
          case "$2" in
             github.com) echo github ;;
             gitlab.com) echo gitlab ;;
             bitbucket.org) echo bitbucket ;;
-            gitea.com|codeberg.org) echo gitea ;;
-            tangled.org|tangled.sh) echo tangled ;;
+            gitea.com | codeberg.org) echo gitea ;;
+            tangled.org | tangled.sh) echo tangled ;;
          esac
          ;;
    esac
@@ -67,18 +67,21 @@ default_host() {
 }
 
 # GitLab, Gitea/Forgejo and Tangled knots are often self-hosted: ask for the server.
-self_hostable() { case "$1" in gitlab|gitea|tangled) return 0 ;; esac; return 1; }
+self_hostable() {
+   case "$1" in gitlab | gitea | tangled) return 0 ;; esac
+   return 1
+}
 
 # The hosted services themselves — never "self-hosted", always port 22.
 public_host() {
    case "$1" in
-      github.com|gitlab.com|bitbucket.org|gitea.com|codeberg.org|tangled.org) return 0 ;;
+      github.com | gitlab.com | bitbucket.org | gitea.com | codeberg.org | tangled.org) return 0 ;;
    esac
    return 1
 }
 
 # Default SSH port of a self-hosted server (a knot listens on 2222).
-self_hosted_port() { case "$1" in tangled) echo 2222 ;; *) echo 22 ;; esac; }
+self_hosted_port() { case "$1" in tangled) echo 2222 ;; *) echo 22 ;; esac }
 
 service_page() {
    case "$1" in
@@ -104,7 +107,7 @@ service_label() {
 # What "ssh -T git@host" answers once the key is accepted.
 service_greeting() {
    case "$1" in
-      github|gitea) echo "successfully authenticated" ;;
+      github | gitea) echo "successfully authenticated" ;;
       gitlab) echo "Welcome to GitLab" ;;
       bitbucket) echo "authenticated via ssh key" ;;
       # "Hi <you>! You're authenticated to <knot> knot."
@@ -133,11 +136,20 @@ copy_to_clipboard() {
    local text=$1
    if [ -z "${SSH_CONNECTION:-}" ]; then
       if command -v pbcopy >/dev/null 2>&1; then
-         printf '%s' "$text" | pbcopy && { echo "pbcopy"; return 0; }
+         printf '%s' "$text" | pbcopy && {
+            echo "pbcopy"
+            return 0
+         }
       elif [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
-         printf '%s' "$text" | wl-copy && { echo "wl-copy"; return 0; }
+         printf '%s' "$text" | wl-copy && {
+            echo "wl-copy"
+            return 0
+         }
       elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then
-         printf '%s' "$text" | xclip -selection clipboard && { echo "xclip"; return 0; }
+         printf '%s' "$text" | xclip -selection clipboard && {
+            echo "xclip"
+            return 0
+         }
       fi
    fi
    # Called inside $(...), so stdout is never the terminal: write to /dev/tty,
@@ -272,14 +284,33 @@ main() {
    local name="" host="" port="" user="" no_pass=0 key alias page kind default
    while [ $# -gt 0 ]; do
       case "$1" in
-         --host) host=${2:?--host needs a value}; shift ;;
-         --port) port=${2:?--port needs a value}; shift ;;
-         --user) user=${2:?--user needs a value}; shift ;;
+         --host)
+            host=${2:?--host needs a value}
+            shift
+            ;;
+         --port)
+            port=${2:?--port needs a value}
+            shift
+            ;;
+         --user)
+            user=${2:?--user needs a value}
+            shift
+            ;;
          --no-passphrase) no_pass=1 ;;
-         --list) list_keys; exit 0 ;;
-         -y|--yes) NONINTERACTIVE=1 ;;
-         -h|--help) usage; exit 0 ;;
-         -*) err "Unknown option: $1"; usage; exit 2 ;;
+         --list)
+            list_keys
+            exit 0
+            ;;
+         -y | --yes) NONINTERACTIVE=1 ;;
+         -h | --help)
+            usage
+            exit 0
+            ;;
+         -*)
+            err "Unknown option: $1"
+            usage
+            exit 2
+            ;;
          *) name=$1 ;;
       esac
       shift
@@ -321,7 +352,7 @@ main() {
    fi
    host=${host#*://}
    host=${host%%/*}
-   [ "$host" = tangled.sh ] && host=tangled.org   # moved to tangled.org
+   [ "$host" = tangled.sh ] && host=tangled.org # moved to tangled.org
    kind=$(service_kind "$name" "$host")
 
    # Self-hosted Gitea/GitLab often listen on another port (2222 in Docker).

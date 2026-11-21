@@ -13,7 +13,7 @@ alias ...='cd ../..'
 alias ....='cd ../../..'
 
 # ── System ─────────────────────────────────────────────────
-alias reboot='sudo reboot'   # molly-guard asks for the hostname first
+alias reboot='sudo reboot' # molly-guard asks for the hostname first
 alias update='sudo apt update && sudo apt upgrade -y'
 alias cleanup='sudo apt autoremove -y && sudo apt autoclean'
 
@@ -36,6 +36,14 @@ alias jctl='sudo journalctl'
 # ── Find / Search ──────────────────────────────────────────
 fh() { find . -name "*$1*"; }
 
+# Debian/Ubuntu install fd and bat as fdfind and batcat.
+if ! command -v fd >/dev/null && command -v fdfind >/dev/null; then
+   alias fd=fdfind
+fi
+if ! command -v bat >/dev/null && command -v batcat >/dev/null; then
+   alias bat=batcat
+fi
+
 # ── Misc ───────────────────────────────────────────────────
 alias df='df -h'
 alias du='du -h'
@@ -45,3 +53,4 @@ alias myip='hostname -I'
 alias myipext='curl -s ifconfig.me && echo'
 alias aliases='echo "── Aliases ──" && alias'
 alias path='echo -e ${PATH//:/\\n}'
+mkcd() { mkdir -p "$1" && cd "$1" || return; }

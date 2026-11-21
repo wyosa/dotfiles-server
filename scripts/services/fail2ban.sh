@@ -23,7 +23,10 @@ apply() {
    apt_install fail2ban python3-systemd
 
    ports=$(ssh_ports)
-   [ -n "$ports" ] || { err "Cannot determine SSH ports"; exit 1; }
+   [ -n "$ports" ] || {
+      err "Cannot determine SSH ports"
+      exit 1
+   }
    ports=$(printf '%s\n' "$ports" | paste -sd, -)
    sudo install -d -m 755 /etc/fail2ban/jail.d
 
