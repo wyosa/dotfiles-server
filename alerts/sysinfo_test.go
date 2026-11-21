@@ -50,7 +50,7 @@ func TestParseMeminfo(t *testing.T) {
 
 func TestParseUptimeAndLoad(t *testing.T) {
 	d, err := parseUptime("93784.52 180000.00\n")
-	if err != nil || formatDuration(d) != "1d 2h 3m" {
+	if err != nil || formatDuration(d) != "1d 2h" {
 		t.Errorf("uptime %v %v", formatDuration(d), err)
 	}
 	load, err := parseLoadavg("0.12 0.08 0.05 1/234 5678\n")
@@ -101,7 +101,7 @@ func TestFormatDuration(t *testing.T) {
 		45 * time.Second:            "45s",
 		3 * time.Minute:             "3m",
 		2*time.Hour + 5*time.Minute: "2h 5m",
-		50 * time.Hour:              "2d 2h 0m",
+		50 * time.Hour:              "2d 2h",
 	} {
 		if got := formatDuration(d); got != want {
 			t.Errorf("formatDuration(%s) = %s, want %s", d, got, want)
@@ -119,14 +119,30 @@ func TestRenderStatusPlain(t *testing.T) {
 		HasF2B: true, F2B: fail2banInfo{Current: 1, Total: 9},
 	}
 	plain := renderStatus(s, plainFmt, 90)
-	if strings.Contains(plain, "<code>") || !strings.Contains(plain, "a<b>.service") || !strings.Contains(plain, "95% used, 10.0G free ⚠️") {
+	want := "uptime   3h 0m\nload     0.1 of 2 cores · ok\nmemory   3.0G of 4.0G · 75%\n/        95% · 10.0G free ▲\nunits    ✗ a<b>.service\nreboot   ↯ required\nbans     1 now · 9 total"
+	if plain != want {
 		t.Errorf("plain:\n%s", plain)
 	}
 	html := renderStatus(s, htmlFmt, 90)
-	if !strings.Contains(html, "<code>a&lt;b&gt;.service</code>") || !strings.Contains(html, "1 banned now, 9 total") {
+	if !strings.HasPrefix(html, "<pre>uptime") || !strings.Contains(html, "✗ a&lt;b&gt;.service") || strings.Contains(html, "docker") {
 		t.Errorf("html:\n%s", html)
 	}
-	if strings.Contains(html, "Docker") {
-		t.Error("docker line without docker")
+}
+
+func TestLoadVerdict(t *testing.T) {
+	for _, c := range []struct {
+		load string
+		cpus int
+		want string
+	}{
+		{"0.42", 4, "0.4 of 4 cores · ok"},
+		{"4.00", 4, "4.0 of 4 cores · busy"},
+		{"9.1", 4, "9.1 of 4 cores · overloaded"},
+		{"1.5", 1, "1.5 of 1 core · busy"},
+		{"n/a", 4, "n/a"},
+	} {
+		if got := loadVerdict(c.load, c.cpus); got != c.want {
+			t.Errorf("loadVerdict(%s, %d) = %q, want %q", c.load, c.cpus, got, c.want)
+		}
 	}
 }

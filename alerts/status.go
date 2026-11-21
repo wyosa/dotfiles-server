@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +39,8 @@ type statusInfo struct {
 	HasF2B bool
 	F2B    fail2banInfo
 	F2BErr error
+
+	SSH string // "keys only" / "passwords allowed ▲"; "" when unknown
 }
 
 func collectStatus(ctx context.Context) statusInfo {
@@ -58,98 +63,172 @@ func collectStatus(ctx context.Context) statusInfo {
 		s.DockerRunning, s.DockerTotal, s.DockerErr = dockerCounts(ctx)
 	}
 	s.F2B, s.HasF2B, s.F2BErr = fail2banStatus(ctx)
+	s.SSH, _ = sshPosture(ctx)
 	return s
 }
 
+// shortErr is an error for people: missing tools read "X is not installed".
 func shortErr(err error) string {
-	msg := err.Error()
-	if len(msg) > 120 {
-		msg = msg[:120] + "…"
+	var execErr *exec.Error
+	if errors.As(err, &execErr) && errors.Is(execErr.Err, exec.ErrNotFound) {
+		return execErr.Name + " is not installed"
 	}
-	return msg
+	return clip(err.Error(), 120)
 }
 
-// renderStatus renders the /status body as Telegram HTML or plain text.
-func renderStatus(s statusInfo, f textFmt, diskThreshold int) string {
-	var b strings.Builder
-	line := func(format string, a ...interface{}) {
-		fmt.Fprintf(&b, format+"\n", a...)
-	}
-	unknown := func(err error) string { return "unknown (" + f.esc(shortErr(err)) + ")" }
+// statusRows are the key/value rows of the status table.
+func statusRows(s statusInfo, diskThreshold int) [][2]string {
+	var rows [][2]string
+	add := func(k, v string) { rows = append(rows, [2]string{k, v}) }
+	unknown := func(err error) string { return "? " + clip(shortErr(err), 23) }
 
 	if s.UptimeErr != nil {
-		line("⏱ Uptime: %s", unknown(s.UptimeErr))
+		add("uptime", unknown(s.UptimeErr))
 	} else {
-		line("⏱ Uptime: %s", formatDuration(s.Uptime))
+		add("uptime", formatDuration(s.Uptime))
 	}
-
 	if s.LoadErr != nil {
-		line("📊 Load: %s", unknown(s.LoadErr))
+		add("load", unknown(s.LoadErr))
 	} else {
-		line("📊 Load: %s %s %s (%s)", s.Load[0], s.Load[1], s.Load[2], plural(s.CPUs, "CPU"))
+		add("load", loadVerdict(s.Load[0], s.CPUs))
 	}
-
 	if s.MemErr != nil {
-		line("🧠 Memory: %s", unknown(s.MemErr))
+		add("memory", unknown(s.MemErr))
 	} else {
 		used := s.MemTotal - s.MemAvail
-		line("🧠 Memory: %s / %s (%d%%)", humanBytes(used), humanBytes(s.MemTotal), usedPercent(used, s.MemAvail))
+		add("memory", fmt.Sprintf("%s of %s · %d%%", humanBytes(used), humanBytes(s.MemTotal), usedPercent(used, s.MemAvail)))
 	}
-
 	switch {
 	case s.DiskErr != nil:
-		line("💾 Disks: %s", unknown(s.DiskErr))
+		add("disk", unknown(s.DiskErr))
 	case len(s.Disks) == 0:
-		line("💾 Disks: none found")
-	default:
-		line("💾 Disks:")
-		for _, d := range s.Disks {
-			warn := ""
-			if diskThreshold > 0 && d.UsedPct >= diskThreshold {
-				warn = " ⚠️"
-			}
-			line("   %s — %d%% used, %s free%s", f.code(d.Mount), d.UsedPct, humanBytes(d.Avail), warn)
-		}
+		add("disk", "no local disks")
 	}
-
+	for _, d := range s.Disks {
+		v := fmt.Sprintf("%d%% · %s free", d.UsedPct, humanBytes(d.Avail))
+		if diskThreshold > 0 && d.UsedPct >= diskThreshold {
+			v += " ▲"
+		}
+		add(mountKey(d.Mount), v)
+	}
 	switch {
 	case s.UnitsErr != nil:
-		line("⚙️ Failed units: %s", unknown(s.UnitsErr))
+		add("units", unknown(s.UnitsErr))
 	case len(s.Units) == 0:
-		line("⚙️ Failed units: none")
+		add("units", "✓ all running")
 	default:
-		names := make([]string, len(s.Units))
 		for i, u := range s.Units {
-			names[i] = f.code(u)
+			k := ""
+			if i == 0 {
+				k = "units"
+			}
+			if i == 5 {
+				add(k, fmt.Sprintf("… %d more", len(s.Units)-i))
+				break
+			}
+			add(k, "✗ "+clip(u, 24))
 		}
-		line("⚙️ Failed units: %s", joinCapped(names, 15, ", "))
 	}
-
 	if s.Reboot {
-		if len(s.RebootPkgs) > 0 {
-			line("🔄 Reboot required: yes (%s)", f.esc(joinCapped(s.RebootPkgs, 10, ", ")))
-		} else {
-			line("🔄 Reboot required: yes")
-		}
+		add("reboot", "↯ required")
 	} else {
-		line("🔄 Reboot required: no")
+		add("reboot", "not needed")
 	}
-
 	if s.HasDocker {
 		if s.DockerErr != nil {
-			line("🐳 Docker: %s", unknown(s.DockerErr))
+			add("docker", unknown(s.DockerErr))
 		} else {
-			line("🐳 Docker: %d/%d running", s.DockerRunning, s.DockerTotal)
+			add("docker", fmt.Sprintf("%d of %d running", s.DockerRunning, s.DockerTotal))
 		}
 	}
-
 	if s.HasF2B {
 		if s.F2BErr != nil {
-			line("🚫 Fail2ban sshd: %s", unknown(s.F2BErr))
+			add("bans", unknown(s.F2BErr))
 		} else {
-			line("🚫 Fail2ban sshd: %d banned now, %d total", s.F2B.Current, s.F2B.Total)
+			add("bans", fmt.Sprintf("%d now · %d total", s.F2B.Current, s.F2B.Total))
 		}
 	}
+	if s.SSH != "" {
+		add("ssh", s.SSH)
+	}
+	return rows
+}
 
-	return strings.TrimRight(b.String(), "\n")
+var sshRunDir = "/run/sshd" // sshd -T refuses to run without it
+
+// sshPosture tells whether SSH accepts passwords, from `sshd -T`.
+func sshPosture(ctx context.Context) (string, error) {
+	bin := "/usr/sbin/sshd"
+	if !fileExists(bin) {
+		p, err := exec.LookPath("sshd")
+		if err != nil {
+			return "", err
+		}
+		bin = p
+	}
+	if !fileExists(sshRunDir) {
+		_ = os.MkdirAll(sshRunDir, 0o755)
+	}
+	out, err := runCmdTimeout(ctx, 5*time.Second, bin, "-T")
+	if err != nil {
+		return "", err
+	}
+	return parseSSHPosture(out), nil
+}
+
+// parseSSHPosture: passwords count as allowed when password or
+// keyboard-interactive (PAM) authentication is on.
+func parseSSHPosture(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(strings.ToLower(line))
+		if len(f) != 2 || f[1] != "yes" {
+			continue
+		}
+		switch f[0] {
+		case "passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication":
+			return "passwords allowed ▲"
+		}
+	}
+	return "keys only"
+}
+
+// renderStatus renders the status table: a <pre> block for Telegram, plain
+// text for the CLI.
+func renderStatus(s statusInfo, f textFmt, diskThreshold int) string {
+	var lines []string
+	for _, r := range statusRows(s, diskThreshold) {
+		lines = append(lines, fmt.Sprintf("%-8s %s", r[0], r[1]))
+	}
+	if f.html {
+		return pre(lines)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// mountKey fits a mount point in the 8-column key: long paths keep their
+// end ("/var/log/audit" → "…/audit"), which tells mounts apart.
+func mountKey(m string) string {
+	if len([]rune(m)) <= 8 {
+		return m
+	}
+	last := m[strings.LastIndex(m, "/")+1:]
+	return "…/" + clip(last, 6)
+}
+
+// loadVerdict turns the 1-minute load average (processes running or waiting
+// for a CPU) into words: compared with the number of cores it is meaningful,
+// on its own it is not.
+func loadVerdict(load1 string, cpus int) string {
+	v, err := strconv.ParseFloat(load1, 64)
+	if err != nil || cpus <= 0 {
+		return load1
+	}
+	verdict := "ok"
+	switch {
+	case v >= 2*float64(cpus):
+		verdict = "overloaded"
+	case v >= float64(cpus):
+		verdict = "busy"
+	}
+	return fmt.Sprintf("%.1f of %s · %s", v, plural(cpus, "core"), verdict)
 }

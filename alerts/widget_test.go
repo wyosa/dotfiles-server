@@ -84,18 +84,51 @@ func TestEmptyPayload(t *testing.T) {
 	}
 }
 
-func TestSparklineAndStatsText(t *testing.T) {
-	if got := sparkline([]float64{0, 100, math.NaN(), 50}, 100, 10); got != "▁█ ▅" {
+func TestSparklineScaling(t *testing.T) {
+	if got := sparkline([]float64{0, 100, math.NaN(), 50}, 0, 100); got != "▁█ ▅" {
 		t.Errorf("sparkline = %q", got)
 	}
-	vals := make([]float64, 96)
-	if got := sparkline(vals, 100, 32); len([]rune(got)) != 32 {
-		t.Errorf("96 points → %d chars", len([]rune(got)))
+	// 96 and 60 points are resampled to sparkWidth characters.
+	for _, n := range []int{60, 84, 96} {
+		if got := sparkline(make([]float64, n), 0, 100); len([]rune(got)) != sparkWidth {
+			t.Errorf("%d points → %d chars", n, len([]rune(got)))
+		}
 	}
+	// A flat-ish series gets at least a 10-point span: 36..38% stays low-contrast.
+	lo, hi := pctScale([]float64{36, 37, 38, math.NaN()})
+	if hi-lo != minPctSpan || lo != 32 {
+		t.Errorf("pctScale = %v..%v", lo, hi)
+	}
+	if lo, hi := pctScale([]float64{1, 2}); lo != 0 || hi != 10 {
+		t.Errorf("near zero: %v..%v", lo, hi)
+	}
+	if lo, hi := pctScale([]float64{97, 99}); lo != 90 || hi != 100 {
+		t.Errorf("near 100: %v..%v", lo, hi)
+	}
+	if lo, hi := pctScale([]float64{5, 80}); lo != 5 || hi != 80 {
+		t.Errorf("wide: %v..%v", lo, hi)
+	}
+	// Own min..max: a 20→60% series uses the full block range.
+	if got := sparkline([]float64{20, 60}, 20, 60); got != "▁█" {
+		t.Errorf("scaled = %q", got)
+	}
+	r := resample([]float64{1, 3, math.NaN(), math.NaN(), 5, 7}, 3)
+	if r[0] != 3 || !math.IsNaN(r[1]) || r[2] != 7 { // max per group keeps peaks
+		t.Errorf("resample = %v", r)
+	}
+}
+
+func TestStatsText(t *testing.T) {
 	s := fullSeries(rangeSpecs[1])
+	s.Stats.CPUNow, s.Stats.MemNow = 12, 37
 	html := statsText(s, htmlFmt)
-	if !strings.Contains(html, "<pre>CPU ") || !strings.Contains(html, "peak 9.2 GB/s") || !strings.Contains(html, "last 24 hours") {
-		t.Errorf("stats text:\n%s", html)
+	for _, want := range []string{"∿ <b>Graphs</b>\n\n<b>CPU</b>  now 12% · avg 56% · max 100%\n<code>", "\n\n<b>RAM</b>", "peak 9.2 GB/s\n<code>", "</code>\n\n<i>last 24 h · "} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing %q in:\n%s", want, html)
+		}
+	}
+	if strings.Contains(html, "<pre>") {
+		t.Error("sparklines must be inline code, not <pre>")
 	}
 	if plain := statsText(s, plainFmt); strings.Contains(plain, "<") {
 		t.Errorf("plain contains tags:\n%s", plain)
@@ -103,7 +136,7 @@ func TestSparklineAndStatsText(t *testing.T) {
 	if !strings.Contains(statsText(Series{Spec: rangeSpecs[0]}, htmlFmt), "No metrics yet") {
 		t.Error("empty series text")
 	}
-	if c := statsCaption("a<b", s); !strings.Contains(c, "a&lt;b") || utf16Len(c) > 1024 {
+	if c := statsCaption(s); !strings.HasPrefix(c, "∿ <b>Graphs</b>\nCPU avg") || utf16Len(c) > 1024 {
 		t.Errorf("caption = %q", c)
 	}
 }

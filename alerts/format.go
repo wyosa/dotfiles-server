@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -10,11 +11,85 @@ import (
 
 const telegramMaxLen = 4096
 
+// serverIcon is the only colour emoji the bot uses: it marks the host in the
+// panel title. U+FE0F makes every client draw it as an emoji. Everything else
+// stays monochrome (see symbols_test.go).
+const serverIcon = "\U0001F5A5\uFE0F"
+
 func esc(s string) string { return html.EscapeString(s) }
 
-// formatMessage adds the server header to an HTML message body.
-func formatMessage(server, body string) string {
-	return "🖥 <b>" + esc(server) + "</b>\n" + body
+// alertText joins alert items with blank lines. One bot serves one server,
+// so alerts don't repeat the host name.
+func alertText(items ...string) string {
+	return strings.Join(items, "\n\n")
+}
+
+// alert formats one alert: a plain-language headline for people, then
+// technical details, each in <code> (escaped here).
+func alert(symbol, headline string, details ...string) string {
+	text := symbol + " <b>" + esc(headline) + "</b>"
+	for _, d := range details {
+		if d != "" {
+			text += "\n<code>" + esc(d) + "</code>"
+		}
+	}
+	return text
+}
+
+// fitList joins as many items as fit in max runes and adds "+N more" for
+// the rest; a first item that is too long on its own is clipped.
+func fitList(items []string, sep string, max int) string {
+	if len(items) == 0 {
+		return ""
+	}
+	more := func(n int) string {
+		if n == 0 {
+			return ""
+		}
+		return fmt.Sprintf(" +%d more", n)
+	}
+	for n := len(items); n >= 1; n-- {
+		s := strings.Join(items[:n], sep) + more(len(items)-n)
+		if len([]rune(s)) <= max {
+			return s
+		}
+	}
+	suffix := more(len(items) - 1)
+	room := max - len([]rune(suffix))
+	if room < 2 {
+		room = 2
+	}
+	return clip(items[0], room) + suffix
+}
+
+// title is the first line of every view: "◉ <b>Status</b>".
+func title(symbol, name string) string {
+	return symbol + " <b>" + esc(name) + "</b>"
+}
+
+// bar draws a percentage as cells: gauges use ■□ (crisp in monospace),
+// countdowns ▰▱.
+func bar(pct float64, cells int, full, empty string) string {
+	n := int(math.Round(pct / 100 * float64(cells)))
+	if n < 0 {
+		n = 0
+	} else if n > cells {
+		n = cells
+	}
+	return strings.Repeat(full, n) + strings.Repeat(empty, cells-n)
+}
+
+// pre wraps lines in a <pre> table (used only for aligned tables).
+func pre(lines []string) string {
+	return "<pre>" + esc(strings.Join(lines, "\n")) + "</pre>"
+}
+
+// clip shortens s to n runes with an ellipsis.
+func clip(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
 }
 
 // textFmt renders the same text as Telegram HTML or as plain text.
@@ -126,7 +201,7 @@ func formatDuration(d time.Duration) string {
 	mins := int(d.Minutes()) % 60
 	switch {
 	case days > 0:
-		return fmt.Sprintf("%dd %dh %dm", days, hours, mins)
+		return fmt.Sprintf("%dd %dh", days, hours)
 	case hours > 0:
 		return fmt.Sprintf("%dh %dm", hours, mins)
 	default:

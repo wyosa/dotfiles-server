@@ -95,10 +95,13 @@ create_swapfile() {
           sudo mkswap "$SWAP_FILE" >/dev/null && sudo swapon "$SWAP_FILE"; } 2>/dev/null; then
       # Some filesystems reject fallocate'd swap files ("has holes").
       sudo rm -f "$SWAP_FILE"
-      sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$mb" status=progress
-      sudo chmod 600 "$SWAP_FILE"
-      sudo mkswap "$SWAP_FILE" >/dev/null
-      sudo swapon "$SWAP_FILE"
+      if ! { sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$mb" status=progress &&
+             sudo chmod 600 "$SWAP_FILE" && sudo mkswap "$SWAP_FILE" >/dev/null &&
+             sudo swapon "$SWAP_FILE"; }; then
+         sudo rm -f "$SWAP_FILE"
+         err "Could not create swap at $SWAP_FILE"
+         return 1
+      fi
    fi
 
    # Persist: drop entries commented out by earlier recreations, add ours.
@@ -114,10 +117,16 @@ create_swapfile() {
 }
 
 setup_swap() {
-   local ram_mb suggested mb free_mb recreate=0
+   local ram_mb suggested mb free_mb current_mb=0 recreate=0
    ram_mb=$(free -m | awk '/^Mem:/{print $2}')
    suggested=$((ram_mb < 4096 ? ram_mb : 4096))
    echo "💾 Swap (RAM: ${ram_mb}M)"
+
+   # Containers (LXC, OpenVZ) can't swapon; the host decides.
+   if in_container; then
+      echo "   ⏭️  Container ($(systemd-detect-virt --container)) — swap is managed by the host"
+      return 0
+   fi
 
    if [ -n "$(swapon --show --noheadings 2>/dev/null)" ]; then
       swapon --show | sed 's/^/   /'
@@ -143,9 +152,18 @@ setup_swap() {
       err "Invalid swap size: $SWAP_MB (use MB, e.g. 2048, or 2G)"
       return 1
    fi
-   free_mb=$(df -Pm / | awk 'NR == 2 {print $4}')
-   if [ "$recreate" = 0 ] && [ "$free_mb" -lt $((mb + 512)) ]; then
-      err "Not enough disk space for ${mb}M swap (${free_mb}M free on /)"
+   if [ -f "$SWAP_FILE" ]; then
+      current_mb=$(( $(stat -c %s "$SWAP_FILE") / 1024 / 1024 ))
+   fi
+   if [ "$current_mb" = "$mb" ] && swapon --show=NAME --noheadings | grep -qx "$SWAP_FILE" &&
+      [ "$(swapon --show --noheadings | wc -l)" = 1 ]; then
+      echo "   ✅ $SWAP_FILE is already ${mb}M"
+      return 0
+   fi
+   # The old swap file is removed first, so its space counts as free.
+   free_mb=$(( $(df -Pm / | awk 'NR == 2 {print $4}') + current_mb ))
+   if [ "$free_mb" -lt $((mb + 512)) ]; then
+      err "Not enough disk space for ${mb}M swap (${free_mb}M available on /)"
       return 1
    fi
 

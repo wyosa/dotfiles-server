@@ -76,7 +76,7 @@ func TestDiskHysteresis(t *testing.T) {
 		t.Error("89% must not alert")
 	}
 	ps := diskProblems(disk(90), 90, active)
-	if len(ps) != 1 || !strings.Contains(ps[0].Alert, "<code>/data</code>: 90% used, 1.0G free") {
+	if len(ps) != 1 || ps[0].Alert != "▲ <b>Disk is almost full</b>\n<code>/data · 90% used · 1.0G free</code>" {
 		t.Fatalf("90%%: %+v", ps)
 	}
 	active[ps[0].Key] = ps[0]
@@ -88,9 +88,18 @@ func TestDiskHysteresis(t *testing.T) {
 	}
 }
 
-func TestAlertMessage(t *testing.T) {
-	msg := alertMessage([]Problem{{Alert: "A1"}, {Alert: "A2"}}, []Problem{{Resolved: "R1"}})
-	if msg != "A1\nA2\nR1" {
-		t.Errorf("msg = %q", msg)
+func TestAlertItemsAndText(t *testing.T) {
+	items := alertItems([]Problem{{Alert: "A1"}, {Alert: "A2"}}, []Problem{{Resolved: "R1"}})
+	if strings.Join(items, "|") != "A1|A2|R1" {
+		t.Errorf("items = %q", items)
+	}
+	if one := alertText("▲ <b>x</b>\n<code>y</code>"); one != "▲ <b>x</b>\n<code>y</code>" {
+		t.Errorf("single = %q", one)
+	}
+	if many := alertText("a", "b"); many != "a\n\nb" {
+		t.Errorf("batch = %q", many)
+	}
+	if a := alert("▲", "Disk is <almost> full", "/data · 91%", ""); a != "▲ <b>Disk is &lt;almost&gt; full</b>\n<code>/data · 91%</code>" {
+		t.Errorf("alert = %q", a)
 	}
 }

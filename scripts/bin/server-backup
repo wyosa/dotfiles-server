@@ -20,10 +20,12 @@ set -a
 . "$CONF"
 set +a
 
-notify() {
-   if command -v server-alerts >/dev/null 2>&1; then
-      server-alerts send "$1" >/dev/null 2>&1 || true
-   fi
+# Telegram alert via the bot (scripts/services/alerts.sh), if installed;
+# "send" covers a bot binary older than this script.
+notify_failure() {
+   command -v server-alerts >/dev/null 2>&1 || return 0
+   server-alerts event backup-failed "detail=$1" >/dev/null 2>&1 ||
+      server-alerts send "✗ Backup failed — journalctl -u server-backup" >/dev/null 2>&1 || true
 }
 
 run_backup() {
@@ -38,12 +40,24 @@ run_backup() {
       return 1
    fi
 
-   # Executables here run first, e.g. database dumps into a backed-up path.
-   if [ -d "$HOOKS" ]; then
-      run-parts --exit-on-error "$HOOKS"
-   fi
+   # Executables here run first, e.g. database dumps into a backed-up path
+   # (any name — run-parts would silently skip "dump.sh").
+   local hook rc=0
+   for hook in "$HOOKS"/*; do
+      if [ -f "$hook" ] && [ -x "$hook" ]; then
+         echo "server-backup: hook $hook"
+         "$hook"
+      fi
+   done
 
-   restic backup --tag server-backup --exclude-caches --exclude-file "$EXCLUDES" "${paths[@]}"
+   # Exit 3: snapshot saved, but some files could not be read (they vanished
+   # mid-backup, permissions) — still apply retention.
+   restic backup --tag server-backup --exclude-caches --exclude-file "$EXCLUDES" "${paths[@]}" || rc=$?
+   if [ "$rc" = 3 ]; then
+      echo "server-backup: snapshot saved, but some files could not be read (see above)" >&2
+   elif [ "$rc" != 0 ]; then
+      return "$rc"
+   fi
    restic forget --tag server-backup --prune \
       --keep-daily "${BACKUP_KEEP_DAILY:-7}" \
       --keep-weekly "${BACKUP_KEEP_WEEKLY:-4}" \
@@ -52,14 +66,28 @@ run_backup() {
 
 case "${1:-run}" in
    run)
-      trap 'notify "❌ Backup failed — journalctl -u server-backup"' ERR
+      trap 'notify_failure "exit code $?"' ERR
       run_backup
       ;;
    init)
-      if restic cat config >/dev/null 2>&1; then
+      # Create the repository only when restic says there is none — a wrong
+      # password or a network error must not lead to "init".
+      if out=$(restic cat config 2>&1 >/dev/null); then
          echo "Repository already exists: $RESTIC_REPOSITORY"
       else
-         restic init
+         case "$out" in
+            *"wrong password"*|*"no key found"*)
+               echo "server-backup: wrong password for $RESTIC_REPOSITORY" >&2
+               exit 12
+               ;;
+            *"does not exist"*|*"Is there a repository at the following location"*)
+               restic init
+               ;;
+            *)
+               printf '%s\n' "$out" >&2
+               exit 1
+               ;;
+         esac
       fi
       ;;
    *)

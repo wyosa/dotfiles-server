@@ -15,7 +15,19 @@ func listDisks() ([]Disk, error) {
 		return nil, err
 	}
 	var disks []Disk
+	var pools map[string][2]uint64
+	poolsRead := false
 	for _, m := range realMounts(parseMounts(string(data))) {
+		if m.FSType == "zfs" {
+			if !poolsRead {
+				pools, poolsRead = zpoolUsage(), true
+			}
+			if u, ok := pools[m.Device]; ok { // pool-wide, not one dataset's view
+				avail := u[0] - u[1]
+				disks = append(disks, Disk{Mount: m.Mount, Device: m.Device, Total: u[0], Avail: avail, UsedPct: usedPercent(u[1], avail)})
+				continue
+			}
+		}
 		if d, err := diskUsage(m.Mount); err == nil {
 			d.Device = m.Device
 			disks = append(disks, d)
@@ -41,5 +53,6 @@ func diskUsage(path string) (Disk, error) {
 	if total == 0 || used+avail == 0 {
 		return Disk{}, errors.New(path + ": empty filesystem")
 	}
-	return Disk{Mount: path, Total: total, Avail: avail, UsedPct: usedPercent(used, avail)}, nil
+	return Disk{Mount: path, Total: total, Avail: avail, UsedPct: usedPercent(used, avail),
+		Files: uint64(st.Files), Ffree: uint64(st.Ffree)}, nil
 }

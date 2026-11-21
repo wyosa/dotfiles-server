@@ -17,7 +17,7 @@ wait_for_jail() {
 }
 
 apply() {
-   local ports
+   local ports ignore
    echo "🚫 Fail2ban"
    # The systemd backend needs journal support, even on existing installs.
    apt_install fail2ban python3-systemd
@@ -26,6 +26,10 @@ apply() {
    [ -n "$ports" ] || { err "Cannot determine SSH ports"; exit 1; }
    ports=$(printf '%s\n' "$ports" | paste -sd, -)
    sudo install -d -m 755 /etc/fail2ban/jail.d
+
+   # Never ban localhost or the Tailscale network (admin access); add your
+   # own addresses with F2B_IGNOREIP="203.0.113.7 198.51.100.0/24".
+   ignore="127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48${F2B_IGNOREIP:+ $F2B_IGNOREIP}"
 
    sudo tee "$JAIL_FILE" >/dev/null <<EOF
 [sshd]
@@ -36,8 +40,10 @@ findtime = 10m
 maxretry = 3
 backend  = systemd
 bantime  = 24h
+ignoreip = $ignore
 EOF
    echo "   📄 $JAIL_FILE — SSH ($ports): 3 attempts → 24h ban"
+   echo "   🤝 never banned: $ignore"
 
    sudo fail2ban-client -t >/dev/null
    sudo systemctl enable fail2ban

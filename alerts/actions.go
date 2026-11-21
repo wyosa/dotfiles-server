@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"os"
@@ -72,6 +71,9 @@ func (a action) validate() error {
 		if !validUnit(a.arg) {
 			return errors.New("invalid unit name")
 		}
+		if !strings.HasSuffix(a.arg, ".service") {
+			return errors.New("only services can be restarted")
+		}
 	case actRestartContainer:
 		if !validContainer(a.arg) {
 			return errors.New("invalid container name")
@@ -90,13 +92,13 @@ func (a action) validate() error {
 	return nil
 }
 
-// callbackData returns the button data for the action, or "" if it is too long.
+// callbackData returns "a:<prefix>[:arg]", or "" if it is too long.
 func (a action) callbackData() string {
 	for prefix, kind := range actionPrefixes {
 		if kind != a.kind {
 			continue
 		}
-		data := prefix
+		data := "a:" + prefix
 		if a.arg != "" {
 			data += ":" + a.arg
 		}
@@ -108,46 +110,68 @@ func (a action) callbackData() string {
 	return ""
 }
 
+// actionFromCallback parses what follows "a:".
 func actionFromCallback(data string) (action, bool) {
 	prefix, arg, _ := strings.Cut(data, ":")
 	kind, ok := actionPrefixes[prefix]
 	return action{kind: kind, arg: arg}, ok
 }
 
-func (a action) question() string {
+// returnPath is where an action returns when its message is not tracked.
+func (a action) returnPath() string {
 	switch a.kind {
-	case actReboot:
-		return "🔄 Reboot the server now?"
 	case actRestartUnit:
-		return "🔄 Restart unit <code>" + esc(a.arg) + "</code>?"
+		if p := "svc/u:" + a.arg; navData(p) != "" {
+			return p
+		}
+		return "svc"
 	case actRestartContainer:
-		return "🐳 Restart container <code>" + esc(a.arg) + "</code>?"
+		return "docker"
 	case actUpdates:
-		return "📦 Install security updates now (unattended-upgrades)?"
+		return "updates"
 	case actBackup:
-		return "💾 Run a backup now?"
+		return "backup"
 	case actUnban:
-		return "🚫 Unban <code>" + esc(a.arg) + "</code>?"
+		return "bans"
 	}
-	return "Run " + esc(a.kind) + "?"
+	return rootPath
 }
 
-func (a action) title() string {
+// question is the confirmation's headline and detail line.
+func (a action) question(host string) (string, string) {
+	// Only the reboot names the host: a deliberate safety check.
 	switch a.kind {
 	case actReboot:
-		return "Reboot"
+		return "↯ <b>Reboot " + esc(host) + "?</b>", "Offline for a minute or two."
 	case actRestartUnit:
-		return "Restart <code>" + esc(a.arg) + "</code>"
+		return "↺ <b>Restart " + esc(a.arg) + "?</b>", ""
 	case actRestartContainer:
-		return "Restart container <code>" + esc(a.arg) + "</code>"
+		return "↺ <b>Restart " + esc(a.arg) + "?</b>", "docker container"
 	case actUpdates:
-		return "Security updates"
+		return "↓ <b>Install security updates?</b>", "a report follows"
 	case actBackup:
-		return "Backup"
+		return "⊡ <b>Run a backup now?</b>", "runs in the background"
 	case actUnban:
-		return "Unban <code>" + esc(a.arg) + "</code>"
+		return "⊘ <b>Unban " + esc(a.arg) + "?</b>", "sshd jail"
 	}
-	return esc(a.kind)
+	return "<b>Run " + esc(a.kind) + "?</b>", ""
+}
+
+// progress is shown in place of the view while the action runs.
+func (a action) progress() string {
+	switch a.kind {
+	case actReboot:
+		return "◌ Rebooting…"
+	case actRestartUnit, actRestartContainer:
+		return "◌ Restarting <b>" + esc(a.arg) + "</b>…"
+	case actUpdates:
+		return "◌ Starting updates…"
+	case actBackup:
+		return "◌ Starting the backup…"
+	case actUnban:
+		return "◌ Unbanning <b>" + esc(a.arg) + "</b>…"
+	}
+	return "◌ Working…"
 }
 
 // ── Pending confirmations ──────────────────────────────────
@@ -155,7 +179,9 @@ func (a action) title() string {
 type pendingAction struct {
 	action  action
 	userID  int64
+	ret     string // view to return to
 	expires time.Time
+	used    bool // confirmed already: a second tap must not run it again
 }
 
 type pendingStore struct {
@@ -173,6 +199,7 @@ const (
 	takeOK takeStatus = iota
 	takeMissing
 	takeWrongUser
+	takeUsed
 )
 
 func randomNonce() string {
@@ -183,7 +210,8 @@ func randomNonce() string {
 	return hex.EncodeToString(b)
 }
 
-func (s *pendingStore) add(a action, userID int64, now time.Time) string {
+// add registers a confirmation and returns its nonce and expiry.
+func (s *pendingStore) add(a action, userID int64, ret string, now time.Time) (string, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, p := range s.items {
@@ -192,115 +220,278 @@ func (s *pendingStore) add(a action, userID int64, now time.Time) string {
 		}
 	}
 	nonce := randomNonce()
-	s.items[nonce] = pendingAction{action: a, userID: userID, expires: now.Add(confirmTTL)}
-	return nonce
+	expires := now.Add(confirmTTL)
+	s.items[nonce] = pendingAction{action: a, userID: userID, ret: ret, expires: expires}
+	return nonce, expires
 }
 
-// take returns the pending action if userID requested it; a wrong user does
-// not consume it.
-func (s *pendingStore) take(nonce string, userID int64, now time.Time) (action, takeStatus) {
+// take returns the pending action if userID requested it. A wrong user does
+// not consume it; a confirmed one stays as a tombstone until it expires.
+func (s *pendingStore) take(nonce string, userID int64, now time.Time) (pendingAction, takeStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.items[nonce]
-	if !ok || now.After(p.expires) {
+	switch {
+	case !ok || now.After(p.expires):
 		delete(s.items, nonce)
-		return action{}, takeMissing
+		return pendingAction{}, takeMissing
+	case p.used:
+		return p, takeUsed
+	case p.userID != userID:
+		return pendingAction{}, takeWrongUser
 	}
-	if p.userID != userID {
-		return action{}, takeWrongUser
+	p.used = true
+	s.items[nonce] = p
+	return p, takeOK
+}
+
+// cancel drops a confirmation (only for its requester).
+func (s *pendingStore) cancel(nonce string, userID int64, now time.Time) (pendingAction, takeStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.items[nonce]
+	switch {
+	case !ok || now.After(p.expires):
+		delete(s.items, nonce)
+		return pendingAction{}, takeMissing
+	case p.used:
+		return p, takeUsed
+	case p.userID != userID:
+		return pendingAction{}, takeWrongUser
 	}
 	delete(s.items, nonce)
-	return p.action, takeOK
+	return p, takeOK
 }
 
-func confirmKeyboard(nonce string) *InlineKeyboard {
-	return keyboard([]InlineButton{button("✅ Confirm", "ok:"+nonce), button("✖️ Cancel", "no:"+nonce)})
-}
-
-// askAction checks an action and sends the confirmation message. It returns a
-// plain-text notice when the action is refused.
-func (d *daemon) askAction(ctx context.Context, r request, a action) string {
+// checkAction returns a refusal for the user, or "" if a may be requested.
+func (d *daemon) checkAction(a action, userID int64, chatType string) string {
 	if err := a.validate(); err != nil {
-		return "⚠️ " + err.Error()
+		return "▲ " + strings.ToUpper(err.Error()[:1]) + err.Error()[1:]
 	}
 	if !d.cfg.ActionsAllowed {
-		return "⛔ Actions are disabled on this server (ALLOW_ACTIONS=0)"
+		return "⊘ Actions are disabled on this server (ALLOW_ACTIONS=0)."
 	}
-	if !d.cfg.isAdmin(r.userID, r.chat.Type) {
-		return "⛔ Not allowed: you are not an admin of this server"
+	if !d.cfg.isAdmin(userID, chatType) {
+		return "⊘ Not allowed: only admins of this server can do that."
 	}
-	nonce := d.pending.add(a, r.userID, time.Now())
-	d.reply(ctx, a.question()+"\n<i>Expires in 2 minutes.</i>", confirmKeyboard(nonce))
 	return ""
 }
 
-// resolveAction handles the Confirm/Cancel buttons.
+// unitPropsFn is replaced in tests.
+var unitPropsFn = unitProps
+
+// precheck looks at the target before asking: a unit must be loaded and
+// allow manual starts. It returns an extra detail line, or a refusal.
+func (d *daemon) precheck(ctx context.Context, a action) (detail, refusal string) {
+	if a.kind == actReboot {
+		return d.rebootWarnings(ctx), ""
+	}
+	if a.kind != actRestartUnit {
+		return "", ""
+	}
+	p, err := unitPropsFn(ctx, a.arg, "LoadState", "ActiveState", "RefuseManualStart")
+	switch {
+	case err != nil:
+		return "", "▲ " + shortErr(err)
+	case p["LoadState"] != "loaded":
+		return "", "▲ No such service: " + a.arg
+	case p["RefuseManualStart"] == "yes":
+		return "", "⊘ " + a.arg + " can't be started by hand."
+	case !isRunningState(p["ActiveState"]):
+		return "will start it (not running now)", ""
+	}
+	return "", ""
+}
+
+// rebootWarnings: a backup or package installation in progress. The reboot
+// is still allowed.
+func (d *daemon) rebootWarnings(ctx context.Context) string {
+	running := func(unit string) bool {
+		p, err := unitPropsFn(ctx, unit, "ActiveState")
+		return err == nil && isRunningState(p["ActiveState"])
+	}
+	var warn []string
+	if running(backupUnit) {
+		warn = append(warn, "▲ A backup is running right now")
+	}
+	if dpkgLocked() || running(updatesUnit) || running("apt-daily.service") {
+		warn = append(warn, "▲ Updates are being installed", "<i>rebooting now may break them</i>")
+	}
+	return strings.Join(warn, "\n")
+}
+
+// confirmView is the confirmation shown in place of the current view; extra
+// lines (warnings, "will start it") go under the question.
+func (d *daemon) confirmView(a action, nonce, extra string) (string, *InlineKeyboard) {
+	head, detail := a.question(d.cfg.ServerName)
+	if extra != "" {
+		if detail != "" {
+			detail += "\n"
+		}
+		detail += extra
+	}
+	text := head
+	if detail != "" {
+		text += "\n" + detail
+	}
+	text += "\n\n<i>expires in 2 min · only you can confirm</i>"
+	return text, keyboard([]InlineButton{button("✓ Confirm", "ok:"+nonce), button("✕ Cancel", "no:"+nonce)})
+}
+
+// requestAction handles an action button: the message turns into its
+// confirmation; refusals are toasts.
+func (d *daemon) requestAction(ctx context.Context, cq *CallbackQuery, a action) {
+	chat := cq.Message.Chat
+	if notice := d.checkAction(a, cq.From.ID, chat.Type); notice != "" {
+		d.answer(ctx, cq, notice, true)
+		return
+	}
+	extra, refusal := d.precheck(ctx, a)
+	if refusal != "" {
+		d.answer(ctx, cq, refusal, true)
+		return
+	}
+	ret := d.messagePath(chat.ID, cq.Message.MessageID)
+	if ret == "" {
+		ret = a.returnPath()
+	}
+	nonce, expires := d.pending.add(a, cq.From.ID, ret, time.Now())
+	text, kb := d.confirmView(a, nonce, extra)
+	if err := d.ui.EditMessage(ctx, chat.ID, cq.Message.MessageID, text, kb); err != nil && !errors.Is(err, errNotModified) {
+		d.answer(ctx, cq, "▲ "+shortErr(err), true)
+		return
+	}
+	// Keep the message (and the panel's view) while the confirmation is open.
+	d.noteInteraction(chat, cq.Message.MessageID, ret, expires.Unix())
+	d.answer(ctx, cq, "", false)
+}
+
+// typedAction handles /restart, /unban and /reboot: a standalone window with
+// the confirmation (or the refusal). Cancel deletes it; Confirm replaces it
+// with the result message.
+func (d *daemon) typedAction(ctx context.Context, chat Chat, userID int64, a action) {
+	if notice := d.checkAction(a, userID, chat.Type); notice != "" {
+		d.sendNotice(ctx, chat, esc(notice))
+		return
+	}
+	extra, refusal := d.precheck(ctx, a)
+	if refusal != "" {
+		d.sendNotice(ctx, chat, esc(refusal))
+		return
+	}
+	nonce, expires := d.pending.add(a, userID, "", time.Now())
+	text, kb := d.confirmView(a, nonce, extra)
+	d.sendTemp(ctx, chat, "", "", text, kb, expires.Unix())
+}
+
+// sendNotice sends a standalone note with ✕ Close.
+func (d *daemon) sendNotice(ctx context.Context, chat Chat, text string) {
+	d.sendTemp(ctx, chat, "", "", text, closeKeyboard("✕ Close"), 0)
+}
+
+// resolveAction handles ✓ Confirm / ✕ Cancel. A confirmed action runs in its
+// own goroutine so slow actions don't hold a handler slot.
 func (d *daemon) resolveAction(ctx context.Context, cq *CallbackQuery, confirm bool, nonce string) {
+	v := viewer{chat: cq.Message.Chat, user: cq.From.ID}
 	msgID := cq.Message.MessageID
-	a, st := d.pending.take(nonce, cq.From.ID, time.Now())
+	take := d.pending.take
+	if !confirm {
+		take = d.pending.cancel
+	}
+	p, st := take(nonce, cq.From.ID, time.Now())
 	switch st {
+	case takeUsed:
+		d.answer(ctx, cq, "Already running…", false)
+		return
 	case takeWrongUser:
 		d.answer(ctx, cq, "Only the person who asked can confirm or cancel.", true)
 		return
 	case takeMissing:
-		d.answer(ctx, cq, "This request has expired.", false)
-		d.edit(ctx, msgID, "⌛ Request expired.")
+		d.answer(ctx, cq, "This confirmation has expired.", false)
+		d.backTo(ctx, v, msgID, d.messagePath(v.chat.ID, msgID))
 		return
 	}
+	// p.ret is "" for a standalone confirmation opened by a typed command.
 	if !confirm {
 		d.answer(ctx, cq, "Cancelled", false)
-		d.edit(ctx, msgID, "✖️ Cancelled: "+a.title())
+		d.backTo(ctx, v, msgID, p.ret)
 		return
 	}
-	if !d.cfg.ActionsAllowed || !d.cfg.isAdmin(cq.From.ID, cq.Message.Chat.Type) {
-		d.answer(ctx, cq, "Not allowed", true)
-		d.edit(ctx, msgID, "⛔ Not allowed: "+a.title())
+	if notice := d.checkAction(p.action, cq.From.ID, v.chat.Type); notice != "" {
+		d.answer(ctx, cq, notice, true)
+		d.backTo(ctx, v, msgID, p.ret)
 		return
 	}
 	d.answer(ctx, cq, "Running…", false)
-	d.edit(ctx, msgID, "⏳ "+a.title()+"…")
-	log.Printf("action %s %q confirmed by user %d", a.kind, a.arg, cq.From.ID)
-	if result := d.execute(ctx, a, msgID); result != "" {
-		d.edit(ctx, msgID, result)
+	if err := d.ui.EditMessage(ctx, v.chat.ID, msgID, p.action.progress(), nil); err != nil {
+		log.Printf("edit: %v", err)
+	}
+	log.Printf("action %s %q confirmed by user %d", p.action.kind, p.action.arg, cq.From.ID)
+	d.goTask(func() {
+		if r := d.execute(ctx, p.action); r.head != "" {
+			d.postResult(ctx, r)
+		}
+		d.backTo(ctx, v, msgID, p.ret)
+	})
+}
+
+// backTo shows path in a message after a confirmation; with no path (a
+// standalone window) the message is deleted.
+func (d *daemon) backTo(ctx context.Context, v viewer, id int64, path string) {
+	if path == "" {
+		if w := d.windowOf(v.chat.ID, id); w.standalone || w.root != rootPath {
+			d.deleteQuietly(ctx, v.chat.ID, id)
+			d.store.untrack(v.chat.ID, id)
+			return
+		}
+		path = rootPath
+	}
+	if err := d.showIn(ctx, v, id, path); err != nil && !errors.Is(err, errNotModified) {
+		log.Printf("show %s: %v", path, err)
 	}
 }
 
-func (d *daemon) execute(ctx context.Context, a action, msgID int64) string {
+// execute runs a confirmed action and returns its result (empty head: none).
+func (d *daemon) execute(ctx context.Context, a action) result {
+	fail := func(head string, err error) result {
+		return result{head: "✗ <b>" + head + "</b>", detail: esc(shortErr(err))}
+	}
 	switch a.kind {
 	case actReboot:
-		d.edit(ctx, msgID, "🔄 Rebooting…")
+		// Post first: the message is deleted on schedule after the reboot.
+		d.postResult(ctx, result{head: "↯ <b>Rebooting</b>", detail: "back in a minute or two"})
 		// systemctl, not /sbin/reboot: molly-guard wraps the latter.
 		if _, err := runCmdTimeout(ctx, 30*time.Second, "systemctl", "reboot"); err != nil {
-			return "❌ Reboot failed: " + esc(shortErr(err))
+			return fail("Reboot failed", err)
 		}
-		return ""
+		return result{}
 
 	case actRestartUnit:
 		if a.arg == "server-alerts" || a.arg == "server-alerts.service" {
 			if _, err := runCmd(ctx, "systemctl", "restart", "--no-block", a.arg); err != nil {
-				return "❌ Restart failed: " + esc(shortErr(err))
+				return fail("Restart failed", err)
 			}
-			return "🔄 Restarting server-alerts: expect a start message."
+			return result{head: "↻ <b>server-alerts</b> restarting", detail: "back in a few seconds"}
 		}
 		_, err := runCmdTimeout(ctx, 3*time.Minute, "systemctl", "restart", a.arg)
 		state, _ := runCmd(ctx, "systemctl", "is-active", a.arg)
 		state = strings.TrimSpace(state)
 		if err != nil {
-			return fmt.Sprintf("❌ Restart of <code>%s</code> failed (%s): %s", esc(a.arg), esc(state), esc(shortErr(err)))
+			return result{head: "✗ <b>" + esc(a.arg) + "</b> failed to restart", detail: esc(shortErr(err))}
 		}
-		return fmt.Sprintf("✅ <code>%s</code> restarted: %s", esc(a.arg), esc(state))
+		return result{head: "✓ <b>" + esc(a.arg) + "</b> restarted", detail: "now " + esc(state)}
 
 	case actRestartContainer:
 		if _, err := runCmdTimeout(ctx, 3*time.Minute, "docker", "restart", a.arg); err != nil {
-			return "❌ Restart of container <code>" + esc(a.arg) + "</code> failed: " + esc(shortErr(err))
+			return result{head: "✗ <b>" + esc(a.arg) + "</b> failed to restart", detail: esc(shortErr(err))}
 		}
-		return "✅ Container <code>" + esc(a.arg) + "</code> restarted"
+		return result{head: "✓ <b>" + esc(a.arg) + "</b> restarted", detail: "docker container"}
 
 	case actUpdates:
 		if _, err := runCmd(ctx, "systemctl", "start", "--no-block", updatesUnit); err != nil {
-			return "❌ Could not start updates: " + esc(shortErr(err))
+			return fail("Updates did not start", err)
 		}
-		return "📦 Installing security updates in the background. A report follows when unattended-upgrades finishes (only if something was installed or failed)."
+		return result{head: "↓ <b>Installing security updates</b>", detail: "report follows"}
 
 	case actBackup:
 		return d.startBackup(ctx)
@@ -308,14 +499,14 @@ func (d *daemon) execute(ctx context.Context, a action, msgID int64) string {
 	case actUnban:
 		out, err := runCmd(ctx, "fail2ban-client", "set", "sshd", "unbanip", a.arg)
 		if err != nil {
-			return "❌ Unban failed: " + esc(shortErr(err))
+			return fail("Unban failed", err)
 		}
 		if strings.TrimSpace(out) == "0" {
-			return "ℹ️ <code>" + esc(a.arg) + "</code> was not banned"
+			return result{head: "○ <b>" + esc(a.arg) + "</b> was not banned", detail: "sshd jail"}
 		}
-		return "✅ <code>" + esc(a.arg) + "</code> unbanned"
+		return result{head: "✓ <b>" + esc(a.arg) + "</b> unbanned", detail: "sshd jail"}
 	}
-	return "⚠️ Unknown action"
+	return result{head: "▲ <b>Unknown action</b>"}
 }
 
 // ── Backup ─────────────────────────────────────────────────
@@ -347,66 +538,112 @@ func isRunningState(s string) bool {
 	return s == "activating" || s == "active" || s == "deactivating" || s == "reloading"
 }
 
-func (d *daemon) startBackup(ctx context.Context) string {
+func (d *daemon) startBackup(ctx context.Context) result {
 	props, err := unitProps(ctx, backupUnit, "ActiveState", "LoadState", "InactiveExitTimestampMonotonic")
 	if err != nil {
-		return "❌ " + esc(shortErr(err))
+		return result{head: "✗ <b>Backup failed to start</b>", detail: esc(shortErr(err))}
 	}
 	if props["LoadState"] == "not-found" {
-		return "❌ <code>" + backupUnit + "</code> is not installed"
+		return result{head: "✗ <b>Backup failed to start</b>", detail: backupUnit + " is not installed"}
 	}
 	running := isRunningState(props["ActiveState"])
 	if !running {
 		if _, err := runCmd(ctx, "systemctl", "start", "--no-block", backupUnit); err != nil {
-			return "❌ Could not start the backup: " + esc(shortErr(err))
+			return result{head: "✗ <b>Backup failed to start</b>", detail: esc(shortErr(err))}
 		}
 	}
-	t0 := props["InactiveExitTimestampMonotonic"]
-	d.goTask(func() { d.watchBackup(ctx, running, t0) })
+	w := backupWatch{Since: time.Now().Unix(), Started: running, T0: props["InactiveExitTimestampMonotonic"]}
+	if d.beginBackupWatch(w) {
+		d.goTask(func() { d.watchBackup(ctx, w) })
+	} // else the watcher that is already running reports
 	if running {
-		return "💾 A backup is already running. I'll report when it finishes."
+		return result{head: "● <b>Backup already running</b>", detail: "result follows"}
 	}
-	return "💾 Backup started. I'll report when it finishes."
+	return result{head: "⊡ <b>Backup started</b>", detail: "result follows"}
+}
+
+// beginBackupWatch claims the single backup watcher and persists it, so a
+// restart resumes it.
+func (d *daemon) beginBackupWatch(w backupWatch) bool {
+	d.watchMu.Lock()
+	defer d.watchMu.Unlock()
+	if d.backupWatching {
+		return false
+	}
+	d.backupWatching = true
+	d.store.update(func(st *botState) { st.BackupWatch = &w })
+	return true
+}
+
+func (d *daemon) endBackupWatch() {
+	d.watchMu.Lock()
+	defer d.watchMu.Unlock()
+	d.backupWatching = false
+	d.store.update(func(st *botState) { st.BackupWatch = nil })
+}
+
+// resumeBackupWatch continues a watch that was running before a restart.
+func (d *daemon) resumeBackupWatch(ctx context.Context) {
+	var w *backupWatch
+	d.store.read(func(st *botState) {
+		if st.BackupWatch != nil {
+			c := *st.BackupWatch
+			w = &c
+		}
+	})
+	if w == nil {
+		return
+	}
+	d.watchMu.Lock()
+	d.backupWatching = true
+	d.watchMu.Unlock()
+	d.goTask(func() { d.watchBackup(ctx, *w) })
 }
 
 // watchBackup waits for the backup unit to finish and reports the result.
-// started is true if the unit was already running; otherwise a change of
-// InactiveExitTimestampMonotonic (t0) shows that our run has begun.
-func (d *daemon) watchBackup(ctx context.Context, started bool, t0 string) {
-	begin := time.Now()
+// w.Started is true once our run has begun (or the unit was already
+// running); until then a change of InactiveExitTimestampMonotonic (w.T0)
+// shows the start.
+func (d *daemon) watchBackup(ctx context.Context, w backupWatch) {
+	begin := time.Unix(w.Since, 0)
+	finish := func(r result) {
+		d.postResult(ctx, r)
+		d.endBackupWatch()
+	}
 	for time.Since(begin) < backupWatchMax {
 		if sleepCtx(ctx, backupPoll) != nil {
-			return
+			return // shutting down: the persisted watch resumes after the restart
 		}
 		props, err := unitProps(ctx, backupUnit, "ActiveState", "Result", "InactiveExitTimestampMonotonic")
 		if err != nil {
 			log.Printf("backup watch: %v", err)
 			continue
 		}
-		if !started {
-			if props["InactiveExitTimestampMonotonic"] != t0 {
-				started = true
+		if !w.Started {
+			if props["InactiveExitTimestampMonotonic"] != w.T0 {
+				w.Started = true
+				ws := w
+				d.store.update(func(st *botState) { st.BackupWatch = &ws })
 			} else if time.Since(begin) > 2*time.Minute {
-				d.reply(ctx, "⚠️ The backup did not start. Check <code>systemctl status "+backupUnit+"</code>.", nil)
+				finish(result{head: "▲ <b>Backup did not start</b>", detail: "see <code>systemctl status " + backupUnit + "</code>"})
 				return
 			}
 		}
 		state := props["ActiveState"]
-		if !started || isRunningState(state) {
+		if !w.Started || isRunningState(state) {
 			continue
 		}
 		took := formatDuration(time.Since(begin))
 		if state == "inactive" && props["Result"] == "success" {
-			d.reply(ctx, "✅ Backup finished ("+took+")", nil)
+			finish(result{head: "✓ <b>Backup finished</b>", detail: "took " + took})
 			return
 		}
-		logs, _ := runCmd(ctx, "journalctl", "-u", backupUnit, "-n", "15", "--no-pager", "-o", "cat")
-		msg := fmt.Sprintf("❌ Backup failed (%s, after %s)", esc(props["Result"]), took)
-		if logs = strings.TrimSpace(logs); logs != "" {
-			msg += "\n<pre>" + esc(tailToFit(logs, 2500)) + "</pre>"
+		r := result{head: "✗ <b>Backup failed</b>", detail: esc(props["Result"]) + " after " + took}
+		if logs, _ := runCmd(ctx, "journalctl", "-u", backupUnit, "-n", "15", "--no-pager", "-o", "cat"); strings.TrimSpace(logs) != "" {
+			r.extra = "<pre>" + esc(tailToFit(strings.TrimSpace(logs), 2500)) + "</pre>"
 		}
-		d.reply(ctx, msg, nil)
+		finish(r)
 		return
 	}
-	d.reply(ctx, "⚠️ The backup is still running after "+formatDuration(backupWatchMax)+"; I stopped watching it.", nil)
+	finish(result{head: "▲ <b>Backup still running</b>", detail: "stopped watching after " + formatDuration(backupWatchMax)})
 }

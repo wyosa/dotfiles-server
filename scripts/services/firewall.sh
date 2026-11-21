@@ -4,8 +4,18 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
+# Public SSH rules that must go: in Tailscale-only mode all of them, otherwise
+# the ones (allow OpenSSH, allow 22) that would bypass our rate limit.
+stray_ssh_rules() {
+   if ssh_tailscale_only; then
+      ufw_public_ssh_rules all "$@"
+   else
+      ufw_public_ssh_rules allow-only "$@"
+   fi
+}
+
 apply() {
-   local ports rule
+   local ports rule num
    echo "🧱 UFW firewall"
    apt_install ufw
 
@@ -42,6 +52,12 @@ apply() {
    else
       sudo ufw --force enable
    fi
+
+   # shellcheck disable=SC2086  # one port per word
+   for num in $(stray_ssh_rules $ports); do
+      echo "   ➖ removing $(sudo ufw status numbered | grep -F "[$(printf '%2s' "$num")]" | sed 's/^\[ *[0-9]*\] *//; s/  */ /g')"
+      sudo ufw --force delete "$num" >/dev/null
+   done
 }
 
 verify() {
@@ -74,6 +90,14 @@ verify() {
          fail "SSH rule for port $port not found"
       fi
    done
+   # shellcheck disable=SC2086  # one port per word
+   if [ -n "$ports" ] && [ -n "$(stray_ssh_rules $ports)" ]; then
+      if ssh_tailscale_only; then
+         fail "SSH is still open publicly (rules: $(stray_ssh_rules $ports | paste -sd, -))"
+      else
+         fail "SSH is open without rate limit (rules: $(stray_ssh_rules $ports | paste -sd, -))"
+      fi
+   fi
 
    for rule in ${UFW_ALLOW//,/ }; do
       if sudo ufw status | grep -qE "^${rule}[[:space:]]+ALLOW"; then

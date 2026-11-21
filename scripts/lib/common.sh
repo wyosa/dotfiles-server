@@ -44,6 +44,12 @@ case ":$PATH:" in
 esac
 export PATH
 
+# cloud-init and systemd units run without HOME; dotfiles and go build need it.
+if [ -z "${HOME:-}" ]; then
+   HOME=$(getent passwd "$(id -un)" | cut -d: -f6)
+   export HOME
+fi
+
 # ── Privileges ─────────────────────────────────────────────
 # Minimal Debian installs have no sudo; as root just run the command.
 if [ "$(id -u)" -eq 0 ] && ! command -v sudo >/dev/null 2>&1; then
@@ -78,8 +84,11 @@ NONINTERACTIVE="${NONINTERACTIVE:-0}"
 [ -t 0 ] || NONINTERACTIVE=1
 export NONINTERACTIVE
 
+# Values are taken literally — no shell expansion, so passwords with $, &, '
+# or spaces survive. KEY=value, KEY="value" or KEY='value'; text after
+# " #" on an unquoted value is a comment.
 load_config() {
-   local file="${DFS_CONFIG:-$DFS_ROOT/server.env}" line key
+   local file="${DFS_CONFIG:-$DFS_ROOT/server.env}" line key val
    [ "${DFS_CONFIG_LOADED:-}" = 1 ] && return 0
    export DFS_CONFIG_LOADED=1
    if [ ! -f "$file" ]; then
@@ -89,11 +98,28 @@ load_config() {
       fi
       return 0
    fi
+   # It holds tokens and passwords.
+   if [ -O "$file" ] && [ -n "$(find "$file" -perm /077 2>/dev/null)" ]; then
+      chmod 600 "$file"
+      info "$(basename "$file") holds secrets — permissions set to 600"
+   fi
    while IFS= read -r line || [ -n "$line" ]; do
-      [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+      line=${line#"${line%%[![:space:]]*}"}
+      line=${line#export }
+      [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
       key=${BASH_REMATCH[1]}
+      val=${BASH_REMATCH[2]}
       [ -n "${!key+x}" ] && continue
-      eval "export ${line#"${line%%[![:space:]]*}"}"
+      case "$val" in
+         \"*) val=${val#\"}; val=${val%%\"*} ;;
+         \'*) val=${val#\'}; val=${val%%\'*} ;;
+         *)
+            val=${val%%[[:space:]]#*}
+            val=${val%"${val##*[![:space:]]}"}
+            ;;
+      esac
+      printf -v "$key" '%s' "$val"
+      export "${key?}"
    done < "$file"
 }
 
@@ -190,7 +216,7 @@ apt_update() {
    fi
    # One broken third-party repo must not stop the whole setup; a package
    # that really cannot be found still fails in apt_install.
-   if ! sudo apt-get update -qq; then
+   if ! sudo apt-get update -qq -o DPkg::Lock::Timeout=300; then
       warn "apt-get update reported errors — continuing with the package lists it could fetch"
    fi
    DFS_APT_UPDATED=1
@@ -207,18 +233,27 @@ apt_install() {
    done
    [ ${#missing[@]} -eq 0 ] && return 0
    apt_update
+   # Fresh cloud VMs run apt-daily at boot: wait for its lock instead of failing.
    sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq \
+      -o DPkg::Lock::Timeout=300 \
       -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
       "${missing[@]}"
 }
 
 # ── SSH & UFW ──────────────────────────────────────────────
 # Include the port of the active session (also covers SSH socket activation).
+# sshd -t/-T need /run/sshd, which only exists while ssh.service runs — with
+# socket activation (Ubuntu 24.04) that is not the case until the first login.
+sshd_prepare() { sudo install -d -m 755 /run/sshd; }
+
 ssh_ports() {
    local config session_port
+   sshd_prepare
    config=$(sudo /usr/sbin/sshd -T) || return 1
    session_port=$(printf '%s\n' "${SSH_CONNECTION:-}" | awk '{print $4}')
-   { printf '%s\n' "$config" | awk '$1 == "port" {print $2}'; printf '%s\n' "$session_port"; } |
+   # "port N" lines plus ports from "listenaddress host:port" ([::]:22, 0.0.0.0:2222)
+   { printf '%s\n' "$config" | awk '$1 == "port" {print $2} $1 == "listenaddress" {n = split($2, a, ":"); print a[n]}'
+     printf '%s\n' "$session_port"; } |
       awk '/^[0-9]+$/ && $1 > 0 && $1 < 65536 && !seen[$1]++ {print $1}'
 }
 
@@ -239,6 +274,26 @@ ufw_allow_ssh() {
          sudo ufw limit "$port/tcp" >/dev/null
       fi
    done
+}
+
+# Numbers (descending) of UFW rules that open an SSH port to everyone: any
+# form (22, 22/tcp, OpenSSH, v6) not bound to an interface. With "allow-only",
+# LIMIT rules are kept (they are ours); otherwise every public rule is listed.
+ufw_public_ssh_rules() {
+   local mode=$1 ports
+   shift
+   ports=$(printf '%s|' "$@")
+   sudo ufw status numbered | awk -v ports="${ports%|}" -v mode="$mode" '
+      /^\[ *[0-9]+\]/ {
+         num = $0; sub(/^\[ */, "", num); sub(/\].*/, "", num)
+         rule = $0; sub(/^\[ *[0-9]+\] */, "", rule)
+         to = rule; sub(/  .*/, "", to)
+         if (to ~ / on /) next
+         sub(/ \(v6\)$/, "", to)
+         if (to != "OpenSSH" && to !~ ("^(" ports ")(/tcp)?$")) next
+         if (mode == "allow-only" && rule ~ /LIMIT/) next
+         print num
+      }' | sort -rn
 }
 
 ufw_ssh_allowed() {

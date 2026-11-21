@@ -22,6 +22,7 @@ var (
 	procMounts         = "/proc/self/mounts"
 	rebootRequiredFile = "/var/run/reboot-required"
 	rebootPkgsFile     = "/var/run/reboot-required.pkgs"
+	dpkgLockFile       = "/var/lib/dpkg/lock-frontend"
 )
 
 const cmdTimeout = 10 * time.Second
@@ -44,11 +45,22 @@ func runCmdTimeout(ctx context.Context, timeout time.Duration, name string, args
 			msg = msg[:i]
 		}
 		if msg != "" {
-			return stdout.String(), fmt.Errorf("%s: %v: %s", name, err, msg)
+			return stdout.String(), fmt.Errorf("%s: %w: %s", name, err, msg)
 		}
-		return stdout.String(), fmt.Errorf("%s: %v", name, err)
+		return stdout.String(), fmt.Errorf("%s: %w", name, err)
 	}
 	return stdout.String(), nil
+}
+
+// runCmdCombined is runCmd with stderr merged into the output (docker logs).
+func runCmdCombined(ctx context.Context, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%s: %w", name, err)
+	}
+	return string(out), nil
 }
 
 func hasCommand(name string) bool {
@@ -112,6 +124,16 @@ type Disk struct {
 	Total   uint64
 	Avail   uint64
 	UsedPct int
+	Files   uint64 // inodes; 0 when the filesystem doesn't report them (btrfs, zfs pools)
+	Ffree   uint64
+}
+
+// InodePct is the share of inodes in use (0 without inode counts).
+func (d Disk) InodePct() int {
+	if d.Files == 0 || d.Ffree > d.Files {
+		return 0
+	}
+	return usedPercent(d.Files-d.Ffree, d.Ffree)
 }
 
 var realFS = map[string]bool{
@@ -159,6 +181,15 @@ func realMounts(entries []mountEntry) []mountEntry {
 	for _, e := range entries {
 		if !realFS[e.FSType] {
 			continue
+		}
+		if e.FSType == "zfs" {
+			if strings.Contains(e.Device, "@") {
+				continue // snapshot automount
+			}
+			// Datasets share their pool's space: one entry per pool.
+			if i := strings.IndexByte(e.Device, '/'); i > 0 {
+				e.Device = e.Device[:i]
+			}
 		}
 		if i, ok := index[e.Device]; ok {
 			if len(e.Mount) < len(out[i].Mount) {
@@ -231,12 +262,47 @@ func uniqueFields(s string) []string {
 
 // ── Docker ─────────────────────────────────────────────────
 
-func dockerNames(ctx context.Context, filter string) ([]string, error) {
-	out, err := runCmd(ctx, "docker", "ps", "-a", "--filter", filter, "--format", "{{.Names}}")
+// containerState is what the monitor needs to know about a container.
+type containerState struct {
+	Name                string
+	Running, Restarting bool
+	Health              string // "", healthy, unhealthy, starting
+	Restarts            int
+}
+
+const inspectFormat = "{{.Name}}\t{{.State.Status}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}\t{{.RestartCount}}"
+
+func parseContainerStates(out string) []containerState {
+	var cs []containerState
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) != 4 {
+			continue
+		}
+		n, _ := strconv.Atoi(strings.TrimSpace(f[3]))
+		cs = append(cs, containerState{
+			Name: strings.TrimPrefix(f[0], "/"), Running: f[1] == "running", Restarting: f[1] == "restarting",
+			Health: f[2], Restarts: n,
+		})
+	}
+	return cs
+}
+
+// dockerStates inspects all containers in one call. A container removed in
+// between makes inspect fail for that id only, so partial output is used.
+func dockerStates(ctx context.Context) ([]containerState, error) {
+	ids, err := runCmd(ctx, "docker", "ps", "-aq")
 	if err != nil {
 		return nil, err
 	}
-	return strings.Fields(out), nil
+	if len(strings.Fields(ids)) == 0 {
+		return nil, nil
+	}
+	out, err := runCmd(ctx, "docker", append([]string{"inspect", "--format", inspectFormat}, strings.Fields(ids)...)...)
+	if err != nil && strings.TrimSpace(out) == "" {
+		return nil, err
+	}
+	return parseContainerStates(out), nil
 }
 
 func dockerCounts(ctx context.Context) (running, total int, err error) {
@@ -292,4 +358,34 @@ func fail2banStatus(ctx context.Context) (info fail2banInfo, present bool, err e
 	}
 	info, err = parseFail2ban(out)
 	return info, true, err
+}
+
+// parseZpoolList parses `zpool list -Hp -o name,size,alloc` into size and
+// allocated bytes per pool.
+func parseZpoolList(out string) map[string][2]uint64 {
+	pools := map[string][2]uint64{}
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		size, err1 := strconv.ParseUint(f[1], 10, 64)
+		alloc, err2 := strconv.ParseUint(f[2], 10, 64)
+		if err1 == nil && err2 == nil && size > 0 && alloc <= size {
+			pools[f[0]] = [2]uint64{size, alloc}
+		}
+	}
+	return pools
+}
+
+// zpoolUsage returns pool usage when zpool is installed (else nothing).
+func zpoolUsage() map[string][2]uint64 {
+	if !hasCommand("zpool") {
+		return nil
+	}
+	out, err := runCmdTimeout(context.Background(), 5*time.Second, "zpool", "list", "-Hp", "-o", "name,size,alloc")
+	if err != nil {
+		return nil
+	}
+	return parseZpoolList(out)
 }

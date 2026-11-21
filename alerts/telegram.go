@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -21,8 +22,12 @@ type Telegram struct {
 	token      string
 	client     *http.Client
 	retryDelay time.Duration                                    // first backoff step
+	maxWait    time.Duration                                    // 0: honor any retry_after; else give up beyond it
 	wait       func(ctx context.Context, d time.Duration) error // replaced in tests
 }
+
+// handlerMaxWait caps 429 waits inside update handlers.
+const handlerMaxWait = 5 * time.Second
 
 func newTelegram(cfg *Config) *Telegram {
 	return &Telegram{
@@ -130,6 +135,8 @@ type WidgetQuery struct {
 }
 
 type Update struct {
+	backlog bool // fetched in the first batch after a start
+
 	UpdateID      int64              `json:"update_id"`
 	Message       *Message           `json:"message"`
 	EditedMessage *Message           `json:"edited_message"`
@@ -251,7 +258,11 @@ func (t *Telegram) retryDelayFor(err error, attempt int) (time.Duration, bool) {
 			if s < 1 {
 				s = 1
 			}
-			return time.Duration(s) * time.Second, true
+			wait := time.Duration(s) * time.Second
+			if t.maxWait > 0 && wait > t.maxWait {
+				return 0, false
+			}
+			return wait, true
 		case apiErr.Code < 500:
 			return 0, false
 		}
@@ -261,15 +272,21 @@ func (t *Telegram) retryDelayFor(err error, attempt int) (time.Duration, bool) {
 
 // callText sends HTML text (sendMessage, editMessageText). If Telegram rejects
 // the markup, the text is resent without formatting.
-func (t *Telegram) callText(ctx context.Context, method string, params map[string]interface{}, text string, result interface{}) error {
+func (t *Telegram) callText(ctx context.Context, method string, params map[string]interface{}, text string, result interface{}, retry bool) error {
+	do := t.callRetry
+	if !retry {
+		do = func(ctx context.Context, method string, params map[string]interface{}, result interface{}) error {
+			return t.call(ctx, method, params, result)
+		}
+	}
 	params["text"] = truncateMessage(text, telegramMaxLen)
 	params["parse_mode"] = "HTML"
 	params["disable_web_page_preview"] = true
-	err := t.callRetry(ctx, method, params, result)
+	err := do(ctx, method, params, result)
 	if isAPIError(err, 400, "can't parse entities") {
 		delete(params, "parse_mode")
 		params["text"] = truncateMessage(htmlToPlain(text), telegramMaxLen)
-		err = t.callRetry(ctx, method, params, result)
+		err = do(ctx, method, params, result)
 	}
 	return err
 }
@@ -281,7 +298,7 @@ func (t *Telegram) Send(ctx context.Context, chatID int64, text string, kb *Inli
 		params["reply_markup"] = kb
 	}
 	var m Message
-	err := t.callText(ctx, "sendMessage", params, text, &m)
+	err := t.callText(ctx, "sendMessage", params, text, &m, true)
 	return m, err
 }
 
@@ -290,17 +307,35 @@ func (t *Telegram) SendMessage(ctx context.Context, chatID int64, text string) e
 	return err
 }
 
-// EditMessage replaces a message's text; without kb the keyboard is removed.
+// errNotModified: the edit would not change the message.
+var errNotModified = errors.New("message is not modified")
+
+// EditMessage replaces a message's text and keyboard (nil kb removes it).
 func (t *Telegram) EditMessage(ctx context.Context, chatID, messageID int64, text string, kb *InlineKeyboard) error {
+	return t.editMessage(ctx, chatID, messageID, text, kb, true)
+}
+
+// EditMessageOnce is EditMessage without retries, for low-priority updates
+// such as countdowns: a failed tick is simply skipped.
+func (t *Telegram) EditMessageOnce(ctx context.Context, chatID, messageID int64, text string, kb *InlineKeyboard) error {
+	return t.editMessage(ctx, chatID, messageID, text, kb, false)
+}
+
+func (t *Telegram) editMessage(ctx context.Context, chatID, messageID int64, text string, kb *InlineKeyboard, retry bool) error {
 	params := map[string]interface{}{"chat_id": chatID, "message_id": messageID}
 	if kb != nil {
 		params["reply_markup"] = kb
 	}
-	err := t.callText(ctx, "editMessageText", params, text, nil)
+	err := t.callText(ctx, "editMessageText", params, text, nil, retry)
 	if isAPIError(err, 400, "message is not modified") {
-		return nil
+		return errNotModified
 	}
 	return err
+}
+
+// DeleteMessage makes one attempt; callers decide what to do on errors.
+func (t *Telegram) DeleteMessage(ctx context.Context, chatID, messageID int64) error {
+	return t.call(ctx, "deleteMessage", map[string]interface{}{"chat_id": chatID, "message_id": messageID}, nil)
 }
 
 func (t *Telegram) AnswerCallback(ctx context.Context, id, text string, alert bool) error {
@@ -340,9 +375,26 @@ func (t *Telegram) GetUpdates(ctx context.Context, offset int64, timeout int, al
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second+20*time.Second)
 	defer cancel()
-	var updates []Update
-	err := t.call(ctx, "getUpdates", params, &updates)
-	return updates, err
+	var raws []json.RawMessage
+	if err := t.call(ctx, "getUpdates", params, &raws); err != nil {
+		return nil, err
+	}
+	// Decode one by one: an update we can't parse is logged and skipped (its
+	// id still advances the offset) instead of wedging the loop.
+	updates := make([]Update, 0, len(raws))
+	for _, raw := range raws {
+		var u Update
+		if err := json.Unmarshal(raw, &u); err != nil {
+			var id struct {
+				UpdateID int64 `json:"update_id"`
+			}
+			_ = json.Unmarshal(raw, &id)
+			log.Printf("skipping update %d: %v", id.UpdateID, err)
+			u = Update{UpdateID: id.UpdateID}
+		}
+		updates = append(updates, u)
+	}
+	return updates, nil
 }
 
 func (t *Telegram) SetMyCommands(ctx context.Context, cmds []BotCommand) error {

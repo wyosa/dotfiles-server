@@ -107,30 +107,6 @@ func (d *daemon) loadRangePayload(name string) (string, bool) {
 	return encodePayload(d.cfg.ServerName, loadSeries(d.cfg.MetricsDir, spec, time.Now())), true
 }
 
-// sendStats sends the chart widget in a private chat; in groups (widgets are
-// private-only) or when sendWidget fails it sends sparklines instead.
-func (d *daemon) sendStats(ctx context.Context, chat Chat, rng string) {
-	spec, _ := findRange(rng)
-	s := loadSeries(d.cfg.MetricsDir, spec, time.Now())
-	if chat.Type == "private" {
-		_, err := d.tg.SendWidget(ctx, map[string]interface{}{
-			"chat_id":       chat.ID,
-			"html":          widgetHTML,
-			"width":         widgetWidth,
-			"height":        widgetHeight,
-			"chat_data":     encodePayload(d.cfg.ServerName, s),
-			"caption":       statsCaption(d.cfg.ServerName, s),
-			"parse_mode":    "HTML",
-			"allow_queries": true,
-		})
-		if err == nil {
-			return
-		}
-		log.Printf("sendWidget: %v (sending text instead)", err)
-	}
-	d.reply(ctx, statsText(s, htmlFmt), rangeKeyboard(spec.Name))
-}
-
 // handleWidgetQuery answers range requests from the chart. Every query is
 // answered; an empty answer makes the widget show an error.
 func (d *daemon) handleWidgetQuery(ctx context.Context, q *WidgetQuery) {
@@ -148,18 +124,15 @@ func (d *daemon) handleWidgetQuery(ctx context.Context, q *WidgetQuery) {
 	if err := d.tg.AnswerWidgetQuery(ctx, q.ID, data); err != nil {
 		log.Printf("answerWidgetQuery: %v", err)
 	}
-}
-
-func rangeKeyboard(current string) *InlineKeyboard {
-	var row []InlineButton
-	for _, r := range rangeSpecs {
-		label := r.Name
-		if r.Name == current {
-			label = "• " + label + " •"
+	if q.MessageID != 0 { // using the chart keeps it alive
+		chat := d.cfg.ChatID
+		if q.Chat != nil {
+			chat = q.Chat.ID
 		}
-		row = append(row, button(label, "m:stats:"+r.Name))
+		if t, ok := d.store.get(chat, q.MessageID); ok && t.Kind == kindTemp {
+			d.store.touch(chat, q.MessageID, d.deadline(d.cfg.MessageTTL), "")
+		}
 	}
-	return keyboard(row)
 }
 
 // ── Desktop preview ────────────────────────────────────────

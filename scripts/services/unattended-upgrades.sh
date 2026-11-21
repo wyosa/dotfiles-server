@@ -23,7 +23,10 @@ EOF
    # "${ORIGIN}:${codename}-security" entry silently fails to match).
    echo "   📄 $AUTOUPGRADE_FILE — daily security updates, no automatic reboot"
 
-   sudo systemctl enable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer
+   # Some images ship the apt timers disabled or masked.
+   sudo systemctl unmask apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+   sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+   sudo systemctl enable unattended-upgrades
    sudo systemctl restart unattended-upgrades
 }
 

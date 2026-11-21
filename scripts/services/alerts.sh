@@ -87,8 +87,12 @@ ask_chat() {
       fi
       echo "   Send any message to $bot_name (or add it to a group and write there), then press Enter."
       read -r || true
-      # A running daemon polls the same bot (getUpdates → 409), stop it first.
-      sudo systemctl stop server-alerts 2>/dev/null || true
+      # A running daemon polls the same bot (getUpdates → 409), stop it first;
+      # the EXIT trap starts it again if this step fails or is interrupted.
+      if systemctl is-active --quiet server-alerts; then
+         BOT_STOPPED=1
+         sudo systemctl stop server-alerts
+      fi
       if chats=$(bot chats 2>&1) && [ -n "$chats" ]; then
          echo "   Chats that wrote to the bot:"
          printf '%s\n' "$chats" | awk -F'\t' '{printf "      %s  (%s: %s)\n", $1, $2, $3}'
@@ -107,6 +111,17 @@ ask_chat() {
    fi
 }
 
+# Settings alerts.sh doesn't ask about: environment, else the current config
+# (hand edits survive a re-run), else the default.
+keep() {
+   local value=${!1:-}
+   [ -n "$value" ] || value=$(current "$1")
+   printf '%s' "${value:-$2}"
+}
+
+# Go durations as the bot parses them (2m, 90s, 1h30m), or 0/off.
+valid_duration() { [[ "$1" =~ ^(0|off|([0-9]+(ms|s|m|h))+)$ ]]; }
+
 write_config() {
    local tmp
    tmp=$(mktemp)
@@ -117,17 +132,20 @@ TG_CHAT_ID=$chat
 ALERT_SSH_LOGIN=$ALERT_SSH_LOGIN
 ALERT_FAIL2BAN=$ALERT_FAIL2BAN
 ALERT_DISK_PERCENT=$ALERT_DISK_PERCENT
-ALERT_FAILED_UNITS=${ALERT_FAILED_UNITS:-1}
-ALERT_REBOOT_REQUIRED=${ALERT_REBOOT_REQUIRED:-1}
-ALERT_DOCKER=${ALERT_DOCKER:-1}
-CHECK_INTERVAL=${CHECK_INTERVAL:-60s}
+ALERT_FAILED_UNITS=$(keep ALERT_FAILED_UNITS 1)
+ALERT_REBOOT_REQUIRED=$(keep ALERT_REBOOT_REQUIRED 1)
+ALERT_DOCKER=$(keep ALERT_DOCKER 1)
+ALERT_OOM=$(keep ALERT_OOM 1)
+CHECK_INTERVAL=$(keep CHECK_INTERVAL 60s)
 TG_COMMANDS=$TG_COMMANDS
 ALLOW_ACTIONS=$ALLOW_ACTIONS
 TG_ADMINS=$TG_ADMINS
+MESSAGE_TTL=$MESSAGE_TTL
+ALERT_TTL=$ALERT_TTL
 EOF
    # Self-hosted Bot API server (https://github.com/tdlib/telegram-bot-api)
-   if [ -n "${TG_API_URL:-}" ]; then
-      echo "TG_API_URL=$TG_API_URL" >>"$tmp"
+   if [ -n "$(keep TG_API_URL "")" ]; then
+      echo "TG_API_URL=$(keep TG_API_URL "")" >>"$tmp"
    fi
    sudo install -d -m 700 "$CONF_DIR"
    sudo install -m 600 -o root -g root "$tmp" "$CONF"
@@ -143,7 +161,7 @@ setup_fail2ban_hook() {
 # restored bans after a fail2ban restart are not news
 norestored = 1
 # in the background: send may wait up to a minute when the network is down
-actionban = $BIN send "fail2ban [<name>]: banned <ip> after <failures> failures" >/dev/null 2>&1 &
+actionban = $BIN event ban ip=<ip> jail=<name> failures=<failures> >/dev/null 2>&1 &
 actionunban =
 EOF
       sudo tee "$F2B_JAIL" >/dev/null <<'EOF'
@@ -195,6 +213,9 @@ apply() {
       ALLOW_ACTIONS=0
    fi
    TG_ADMINS=${TG_ADMINS-$(current TG_ADMINS)}
+   # Bot replies vanish after MESSAGE_TTL (0 = keep); alerts stay unless ALERT_TTL is set.
+   MESSAGE_TTL=${MESSAGE_TTL:-$(current MESSAGE_TTL | grep . || echo 2m)}
+   ALERT_TTL=${ALERT_TTL:-$(current ALERT_TTL | grep . || echo 0)}
    if [ -n "$TG_ADMINS" ] && [[ ! "$TG_ADMINS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
       err "Invalid TG_ADMINS: $TG_ADMINS (comma-separated numeric user ids)"
       return 1
@@ -205,18 +226,31 @@ apply() {
       return 1
    fi
 
+   local key
+   for key in MESSAGE_TTL ALERT_TTL; do
+      if ! valid_duration "${!key}"; then
+         err "Invalid $key: ${!key} (e.g. 2m, 90s, 0 = off)"
+         return 1
+      fi
+   done
+   if ! valid_duration "$(keep CHECK_INTERVAL 60s)" && [[ ! "$(keep CHECK_INTERVAL 60s)" =~ ^[0-9]+$ ]]; then
+      err "Invalid CHECK_INTERVAL: $(keep CHECK_INTERVAL 60s)"
+      return 1
+   fi
+
    write_config
    sudo install -m 644 "$SRC_DIR/server-alerts.service" "$UNIT"
    # Report unattended-upgrades results after every run.
    sudo install -d -m 755 "$(dirname "$APT_DROPIN")"
-   printf '# Managed by dotfiles-server\n[Service]\nExecStopPost=-%s upgrades-report\n' "$BIN" |
+   # LANGUAGE=C: unattended-upgrades translates its log, upgrades-report reads English.
+   printf '# Managed by dotfiles-server\n[Service]\nEnvironment=LANGUAGE=C\nExecStopPost=-%s upgrades-report\n' "$BIN" |
       sudo tee "$APT_DROPIN" >/dev/null
    sudo systemctl daemon-reload
    sudo systemctl enable server-alerts >/dev/null 2>&1
    sudo systemctl restart server-alerts
    setup_fail2ban_hook
 
-   sudo "$BIN" send "✅ Alerts configured. Open the menu: /menu"
+   sudo "$BIN" send "✓ Alerts configured — open the panel: /start"
    echo "   📨 Test message sent"
 }
 
@@ -270,5 +304,13 @@ verify() {
    info "Bot: /menu /status /stats /top /docker /services /logs /updates /backup /bans /reboot · logs: journalctl -u server-alerts"
    check_summary
 }
+
+BOT_STOPPED=0
+restart_stopped_bot() {
+   if [ "$BOT_STOPPED" = 1 ] && ! systemctl is-active --quiet server-alerts; then
+      sudo systemctl start server-alerts || true
+   fi
+}
+trap restart_stopped_bot EXIT
 
 run_main "$@"

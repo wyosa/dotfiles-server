@@ -24,13 +24,21 @@ install_tailscale() {
 ts_ip() { tailscale ip -4 2>/dev/null | head -n 1; }
 
 login() {
+   local keyfile
    if [ -n "$(ts_ip)" ]; then
       echo "   ✅ Already connected as $(ts_ip)"
       return 0
    fi
    ask_secret TS_AUTHKEY "   Auth key (https://login.tailscale.com/admin/settings/keys; Enter to log in via URL)"
    if [ -n "$TS_AUTHKEY" ]; then
-      sudo tailscale up --authkey="$TS_AUTHKEY"
+      # Via a file: an argument would show up in ps and in sudo's log.
+      keyfile=$(umask 077 && mktemp)
+      printf '%s' "$TS_AUTHKEY" >"$keyfile"
+      if ! sudo tailscale up --auth-key="file:$keyfile"; then
+         rm -f "$keyfile"
+         return 1
+      fi
+      rm -f "$keyfile"
    elif [ "$NONINTERACTIVE" = 1 ]; then
       err "TS_AUTHKEY is required in non-interactive mode"
       return 1
@@ -72,9 +80,10 @@ restrict_ssh() {
    sudo touch "$SSH_TAILSCALE_ONLY_MARKER"
    # shellcheck disable=SC2086  # one port per word
    ufw_allow_ssh $ports
-   for port in $ports; do
-      sudo ufw --force delete limit "$port/tcp" >/dev/null 2>&1 || true
-      sudo ufw --force delete allow "$port/tcp" >/dev/null 2>&1 || true
+   # Every public SSH rule, in any form: 22/tcp, 22, OpenSSH, v6, LIMIT/ALLOW.
+   # shellcheck disable=SC2086
+   for num in $(ufw_public_ssh_rules all $ports); do
+      sudo ufw --force delete "$num" >/dev/null
    done
    ok "SSH is now reachable only via Tailscale ($(ts_ip))"
    warn "Disable key expiry for this machine in the Tailscale admin console,"
@@ -148,8 +157,8 @@ verify() {
          else
             fail "SSH $port has no tailscale0 rule"
          fi
-         if sudo ufw status | grep -qE "^${port}/tcp[[:space:]]+(ALLOW|LIMIT)"; then
-            fail "SSH $port is still open publicly"
+         if [ -n "$(ufw_public_ssh_rules all "$port")" ]; then
+            fail "SSH $port is still open publicly (sudo ufw status numbered)"
          else
             pass "SSH $port is closed publicly"
          fi

@@ -61,22 +61,65 @@ ask_password() {
    fi
 }
 
-write_config() {
-   local tmp key
-   tmp=$(mktemp)
-   {
-      echo "# Managed by dotfiles-server (scripts/services/backup.sh)"
-      for key in RESTIC_REPOSITORY RESTIC_PASSWORD BACKUP_PATHS BACKUP_TIME \
-                 BACKUP_KEEP_DAILY BACKUP_KEEP_WEEKLY BACKUP_KEEP_MONTHLY \
-                 AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY B2_ACCOUNT_ID B2_ACCOUNT_KEY; do
-         if [ -n "${!key:-}" ]; then
-            printf '%s=%q\n' "$key" "${!key}"
-         fi
-      done
-   } >"$tmp"
+render_config() {
+   local key
+   echo "# Managed by dotfiles-server (scripts/services/backup.sh)"
+   for key in RESTIC_REPOSITORY RESTIC_PASSWORD BACKUP_PATHS BACKUP_TIME \
+              BACKUP_KEEP_DAILY BACKUP_KEEP_WEEKLY BACKUP_KEEP_MONTHLY \
+              AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY B2_ACCOUNT_ID B2_ACCOUNT_KEY; do
+      if [ -n "${!key:-}" ]; then
+         printf '%s=%q\n' "$key" "${!key}"
+      fi
+   done
+}
+
+# Try the new settings against the repository BEFORE installing them, so a
+# typo in the password can't replace the working one. Prints ok | missing.
+probe_repository() {
+   local candidate=$1 out
+   if out=$(sudo bash -c 'set -a; . "$1"; set +a; restic cat config 2>&1 >/dev/null' _ "$candidate"); then
+      echo ok
+      return 0
+   fi
+   case "$out" in
+      *"wrong password"*|*"no key found"*)
+         err "The repository exists, but this password does not open it — nothing was changed"
+         return 1
+         ;;
+      *"does not exist"*|*"Is there a repository at the following location"*)
+         echo missing
+         ;;
+      *)
+         err "Cannot open the repository: $(printf '%s' "$out" | tail -n 3)"
+         return 1
+         ;;
+   esac
+}
+
+# A new local repository on the system disk dies together with the server —
+# usually it means the backup disk is not mounted.
+confirm_local_repository() {
+   local repo=$RESTIC_REPOSITORY dir
+   case "$repo" in
+      /*) ;;
+      *) return 0 ;;
+   esac
+   dir=$repo
+   while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
+   if [ "$(stat -c %d "$dir")" = "$(stat -c %d /)" ]; then
+      warn "$repo is on the system disk — if the backup disk is not mounted, mount it first."
+      ask_yn BACKUP_ON_SYSTEM_DISK "   Create the repository there anyway?" n
+      [ "$BACKUP_ON_SYSTEM_DISK" = 1 ] || { err "Aborted — nothing was changed"; return 1; }
+   fi
+}
+
+install_config() {
+   local candidate=$1
    sudo install -d -m 700 "$CONF_DIR"
-   sudo install -m 600 -o root -g root "$tmp" "$CONF"
-   rm -f "$tmp"
+   if sudo test -f "$CONF"; then
+      sudo cp -p "$CONF" "$CONF.bak"
+   fi
+   sudo install -m 600 -o root -g root "$candidate" "$CONF"
 }
 
 install_units() {
@@ -92,6 +135,9 @@ Type=oneshot
 ExecStart=$WRAPPER run
 Nice=10
 IOSchedulingClass=idle
+# restic needs a cache, or every run re-downloads indexes from the repository
+CacheDirectory=restic
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
 EOF
    sudo tee "$TIMER" >/dev/null <<EOF
 # Managed by dotfiles-server
@@ -111,7 +157,7 @@ EOF
 }
 
 apply() {
-   local saved_repo
+   local saved_repo candidate repo
    echo "💾 Backups (restic)"
    apt_install restic
 
@@ -151,14 +197,31 @@ apply() {
    BACKUP_KEEP_WEEKLY=${BACKUP_KEEP_WEEKLY:-$(current BACKUP_KEEP_WEEKLY | grep . || echo 4)}
    BACKUP_KEEP_MONTHLY=${BACKUP_KEEP_MONTHLY:-$(current BACKUP_KEEP_MONTHLY | grep . || echo 6)}
 
-   write_config
+   candidate=$(umask 077 && mktemp)
+   render_config >"$candidate"
+   if ! repo=$(probe_repository "$candidate"); then
+      rm -f "$candidate"
+      return 1
+   fi
+   if [ "$repo" = missing ] && ! confirm_local_repository; then
+      rm -f "$candidate"
+      return 1
+   fi
+   install_config "$candidate"
+   rm -f "$candidate"
+
    sudo install -m 755 "$DFS_ROOT/scripts/bin/server-backup" "$WRAPPER"
    sudo install -d -m 700 "$HOOKS"
    if ! sudo test -f "$EXCLUDES"; then
       printf '%s\n' '/home/*/.cache' '/root/.cache' '**/node_modules' '**/.venv' |
          sudo tee "$EXCLUDES" >/dev/null
    fi
-   sudo "$WRAPPER" init
+   if [ "$repo" = missing ]; then
+      echo "   ✨ Creating the repository"
+      sudo "$WRAPPER" init
+   else
+      echo "   ✅ Repository opened with this password"
+   fi
    install_units
    echo "   ⏰ Daily at $BACKUP_TIME (±30m), keep ${BACKUP_KEEP_DAILY}d/${BACKUP_KEEP_WEEKLY}w/${BACKUP_KEEP_MONTHLY}m"
 

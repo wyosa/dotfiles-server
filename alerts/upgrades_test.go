@@ -17,8 +17,8 @@ func TestParseUpgradeRunSuccess(t *testing.T) {
 	if !ok || !run.Success || strings.Join(run.Packages, " ") != "curl libcurl4t64" || len(run.Errors) != 0 {
 		t.Fatalf("run = %+v", run)
 	}
-	msg, send := run.message(true)
-	want := "📦 Unattended upgrades: 2 packages\n<code>curl libcurl4t64</code>\n✅ All upgrades installed\n🔄 Reboot required"
+	msg, send := run.message()
+	want := "↓ <b>Security updates installed</b>\n<code>curl libcurl4t64</code>"
 	if !send || msg != want {
 		t.Errorf("msg = %q", msg)
 	}
@@ -33,7 +33,7 @@ func TestParseUpgradeRunUsesLastRun(t *testing.T) {
 	if !ok || !strings.HasPrefix(run.Start, "2026-11-20") || len(run.Packages) != 0 {
 		t.Fatalf("run = %+v", run)
 	}
-	if _, send := run.message(false); send {
+	if _, send := run.message(); send {
 		t.Error("nothing upgraded: must not send")
 	}
 }
@@ -45,14 +45,14 @@ func TestParseUpgradeRunErrors(t *testing.T) {
 2026-11-20 06:10:09,001 ERROR error message: 'E:Sub-process /usr/bin/dpkg returned an error code (1)'
 `
 	run, _ := parseUpgradeRun(log)
-	msg, send := run.message(false)
-	if !send || !strings.Contains(msg, "1 package\n") || !strings.Contains(msg, "⚠️ Errors:\n<pre>Installing the upgrades failed!\nerror message: &#39;E:Sub-process") {
+	msg, send := run.message()
+	if !send || msg != "▲ <b>Some updates failed</b>\n<code>openssl</code>\n<code>Installing the upgrades failed!</code>" {
 		t.Errorf("msg = %q", msg)
 	}
 
 	onlyErr, _ := parseUpgradeRun("x INFO Starting unattended upgrades script\nx ERROR Lock could not be acquired\n")
-	msg, send = onlyErr.message(false)
-	if !send || !strings.HasPrefix(msg, "⚠️ Unattended upgrades failed:") {
+	msg, send = onlyErr.message()
+	if !send || msg != "▲ <b>Updates failed</b>\n<code>Lock could not be acquired</code>" {
 		t.Errorf("msg = %q", msg)
 	}
 }
@@ -64,7 +64,7 @@ x INFO Packages that will be upgraded: curl
 x INFO All upgrades installed
 `
 	run, _ := parseUpgradeRun(log)
-	if _, send := run.message(false); send {
+	if _, send := run.message(); send {
 		t.Error("dry run must not be reported")
 	}
 	if _, ok := parseUpgradeRun("nothing here\n"); ok {

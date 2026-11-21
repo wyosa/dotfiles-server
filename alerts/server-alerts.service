@@ -12,10 +12,31 @@ StateDirectory=server-alerts
 # restic (/backup) needs a writable cache; /root is read-only here
 CacheDirectory=server-alerts
 Environment=XDG_CACHE_HOME=/var/cache/server-alerts
+UMask=0077
+
+# Sandbox. The bot runs as root because it reads the journal, talks to
+# fail2ban/docker sockets and asks systemd (D-Bus) to reboot or restart units;
+# everything else is locked down. Checked against every command it runs
+# (systemctl, journalctl, docker, fail2ban-client, apt, restic, sshd -T, ps).
+# No PrivateDevices: zpool needs /dev/zfs.
 NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=read-only
 PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +13,7 @@ import (
 const (
 	defaultConfigPath = "/etc/server-alerts/config.env"
 	defaultAPIURL     = "https://api.telegram.org"
-	defaultMetricsDir = "/var/lib/server-alerts/metrics"
+	defaultStateDir   = "/var/lib/server-alerts"
 	minCheckInterval  = 5 * time.Second
 )
 
@@ -29,6 +30,7 @@ type Config struct {
 	FailedUnits    bool
 	RebootRequired bool
 	Docker         bool
+	OOM            bool
 	Commands       bool // answer bot commands (getUpdates polling)
 	Interval       time.Duration
 
@@ -36,6 +38,10 @@ type Config struct {
 	Admins          []int64 // extra user ids allowed to run actions
 	MetricsDir      string
 	MetricsInterval time.Duration
+
+	StateDir   string        // panel id, deletion schedule, spool
+	MessageTTL time.Duration // bot messages are deleted after this; 0 keeps them
+	AlertTTL   time.Duration // alerts are deleted after this; 0 keeps them
 }
 
 func configPath(flagValue string) string {
@@ -82,8 +88,11 @@ func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config
 	if cfg.APIURL == "" {
 		cfg.APIURL = defaultAPIURL
 	}
+	if cfg.StateDir = strings.TrimSpace(get("STATE_DIR")); cfg.StateDir == "" {
+		cfg.StateDir = defaultStateDir
+	}
 	if cfg.MetricsDir = strings.TrimSpace(get("METRICS_DIR")); cfg.MetricsDir == "" {
-		cfg.MetricsDir = defaultMetricsDir
+		cfg.MetricsDir = filepath.Join(cfg.StateDir, "metrics")
 	}
 	if cfg.ServerName == "" {
 		if cfg.ServerName, err = os.Hostname(); err != nil || cfg.ServerName == "" {
@@ -101,14 +110,21 @@ func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config
 	p := valueParser{get: get}
 	cfg.SSHLogin = p.bool("ALERT_SSH_LOGIN", true)
 	cfg.DiskPercent = p.percent("ALERT_DISK_PERCENT", 90)
+	if cfg.DiskPercent > 0 && cfg.DiskPercent < 10 && p.err == nil {
+		// Alerts resolve 5 points below the threshold, so it must leave room.
+		p.setErr("ALERT_DISK_PERCENT", strconv.Itoa(cfg.DiskPercent), "0 (off) or 10-100")
+	}
 	cfg.FailedUnits = p.bool("ALERT_FAILED_UNITS", true)
 	cfg.RebootRequired = p.bool("ALERT_REBOOT_REQUIRED", true)
 	cfg.Docker = p.bool("ALERT_DOCKER", true)
+	cfg.OOM = p.bool("ALERT_OOM", true)
 	cfg.Commands = p.bool("TG_COMMANDS", true)
 	cfg.Interval = p.duration("CHECK_INTERVAL", time.Minute, minCheckInterval)
 	cfg.ActionsAllowed = p.bool("ALLOW_ACTIONS", true)
 	cfg.Admins = p.ids("TG_ADMINS")
 	cfg.MetricsInterval = p.duration("METRICS_INTERVAL", time.Minute, time.Second)
+	cfg.MessageTTL = p.ttl("MESSAGE_TTL", 2*time.Minute)
+	cfg.AlertTTL = p.ttl("ALERT_TTL", 0)
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -226,6 +242,15 @@ func (p *valueParser) ids(key string) []int64 {
 		ids = append(ids, id)
 	}
 	return ids
+}
+
+// ttl parses a lifetime: a duration of at least 10s, or 0/off to keep forever.
+func (p *valueParser) ttl(key string, def time.Duration) time.Duration {
+	switch strings.ToLower(strings.TrimSpace(p.get(key))) {
+	case "0", "off", "no", "never":
+		return 0
+	}
+	return p.duration(key, def, 10*time.Second)
 }
 
 func (p *valueParser) duration(key string, def, minimum time.Duration) time.Duration {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -13,25 +15,35 @@ import (
 
 const (
 	diskHysteresis  = 5 // resolve a disk alert below threshold-5%
-	bootWindow      = 10 * time.Minute
-	restartingGrace = 5 // checks without "restarting" before resolving
+	restartingGrace = 5 // checks without a new restart before a crash loop counts as over
+	unitGrace       = 2 // clean checks before a failed unit counts as recovered
 )
 
 type daemon struct {
 	cfg     *Config
-	tg      *Telegram
+	tg      *Telegram // background: alerts, results, the scheduler
+	ui      *Telegram // handlers: gives up on long 429 waits instead of blocking
+	botUser string    // our @username, from getMe
 	pending *pendingStore
+	store   *store         // panels, deletion schedule (STATE_DIR)
 	tasks   sync.WaitGroup // background handlers and watchers
+
+	lastMu sync.Mutex
+	last   Sample // newest metrics sample
+
+	restarts map[string]restartTrack // docker RestartCount per container (monitor goroutine only)
+
+	watchMu        sync.Mutex
+	backupWatching bool
 
 	checkErrs map[string]string // last logged error per check (monitor goroutine only)
 }
 
 func newDaemon(cfg *Config) *daemon {
-	return &daemon{cfg: cfg, tg: newTelegram(cfg), pending: newPendingStore()}
-}
-
-func (d *daemon) send(ctx context.Context, body string) error {
-	return d.tg.SendMessage(ctx, d.cfg.ChatID, formatMessage(d.cfg.ServerName, body))
+	tg := newTelegram(cfg)
+	ui := *tg
+	ui.maxWait = handlerMaxWait
+	return &daemon{cfg: cfg, tg: tg, ui: &ui, pending: newPendingStore(), store: loadStore(cfg.StateDir)}
 }
 
 // Problem is an active alert condition, identified by Key.
@@ -40,17 +52,32 @@ type Problem struct {
 	Alert      string // HTML line sent when the problem appears
 	Resolved   string // HTML line sent when it clears
 	ClearAfter int    // consecutive clean checks needed to resolve (default 1)
+	Level      int    // severity; a higher level than the one reported alerts again
 }
 
 type check struct {
 	name   string
 	prefix string // every key the check produces starts with it
-	run    func(ctx context.Context, active map[string]Problem) ([]Problem, error)
+	run    func(ctx context.Context, active map[string]Problem) (checkOutput, error)
+}
+
+type checkOutput struct {
+	problems []Problem
+	resolved map[string]string // current "resolved" text by key, if it depends on fresh data
+}
+
+// simpleCheck adapts a check whose resolved texts are fixed at detection.
+func simpleCheck(f func(context.Context, map[string]Problem) ([]Problem, error)) func(context.Context, map[string]Problem) (checkOutput, error) {
+	return func(ctx context.Context, active map[string]Problem) (checkOutput, error) {
+		p, err := f(ctx, active)
+		return checkOutput{problems: p}, err
+	}
 }
 
 type checkResult struct {
 	prefix   string
 	problems []Problem
+	resolved map[string]string
 	err      error
 }
 
@@ -82,10 +109,15 @@ func diffState(st alertState, results []checkResult) (alerts, resolved []Problem
 		current := map[string]bool{}
 		for _, p := range r.problems {
 			current[p.Key] = true
-			next.active[p.Key] = p
-			if _, ok := st.active[p.Key]; !ok {
-				alerts = append(alerts, p)
+			old, was := st.active[p.Key]
+			switch {
+			case !was, p.Level > old.Level:
+				alerts = append(alerts, p) // new, or escalated
+			case old.Level > p.Level:
+				// Each level is reported once on the way up: remember the highest.
+				p.Level, p.Alert = old.Level, old.Alert
 			}
+			next.active[p.Key] = p
 		}
 		for k, p := range st.active {
 			if !strings.HasPrefix(k, r.prefix) || current[k] {
@@ -93,6 +125,9 @@ func diffState(st alertState, results []checkResult) (alerts, resolved []Problem
 			}
 			misses := st.misses[k] + 1
 			if misses >= p.ClearAfter {
+				if text, ok := r.resolved[k]; ok {
+					p.Resolved = text
+				}
 				resolved = append(resolved, p)
 				continue
 			}
@@ -104,37 +139,44 @@ func diffState(st alertState, results []checkResult) (alerts, resolved []Problem
 	return alerts, resolved, next
 }
 
-func alertMessage(alerts, resolved []Problem) string {
-	lines := make([]string, 0, len(alerts)+len(resolved))
+// alertItems lists new problems first, then resolved ones.
+func alertItems(alerts, resolved []Problem) []string {
+	items := make([]string, 0, len(alerts)+len(resolved))
 	for _, p := range alerts {
-		lines = append(lines, p.Alert)
+		items = append(items, p.Alert)
 	}
 	for _, p := range resolved {
-		lines = append(lines, p.Resolved)
+		items = append(items, p.Resolved)
 	}
-	return strings.Join(lines, "\n")
+	return items
 }
 
 func (d *daemon) checks() []check {
 	var cs []check
 	if d.cfg.DiskPercent > 0 {
 		threshold := d.cfg.DiskPercent
-		cs = append(cs, check{"disk", "disk:", func(_ context.Context, active map[string]Problem) ([]Problem, error) {
+		cs = append(cs, check{"disk", "disk:", func(_ context.Context, active map[string]Problem) (checkOutput, error) {
 			disks, err := listDisks()
 			if err != nil {
-				return nil, err
+				return checkOutput{}, err
 			}
-			return diskProblems(disks, threshold, active), nil
+			return diskCheck(disks, threshold, active), nil
+		}}, check{"inodes", "inodes:", func(_ context.Context, active map[string]Problem) (checkOutput, error) {
+			disks, err := listDisks()
+			if err != nil {
+				return checkOutput{}, err
+			}
+			return inodeCheck(disks, threshold, active), nil
 		}})
 	}
 	if d.cfg.FailedUnits {
-		cs = append(cs, check{"failed units", "unit:", checkUnits})
+		cs = append(cs, check{"failed units", "unit:", simpleCheck(checkUnits)})
 	}
 	if d.cfg.RebootRequired {
-		cs = append(cs, check{"reboot required", "reboot", checkReboot})
+		cs = append(cs, check{"reboot required", "reboot", simpleCheck(checkReboot)})
 	}
 	if d.cfg.Docker {
-		cs = append(cs, check{"docker", "docker:", checkDocker})
+		cs = append(cs, check{"docker", "docker:", d.checkDocker})
 	}
 	return cs
 }
@@ -145,7 +187,7 @@ func (d *daemon) monitorLoop(ctx context.Context) {
 	if len(checks) == 0 || ctx.Err() != nil {
 		return
 	}
-	state := newAlertState()
+	state := d.loadAlertState()
 	ticker := time.NewTicker(d.cfg.Interval)
 	defer ticker.Stop()
 	for {
@@ -160,25 +202,96 @@ func (d *daemon) monitorLoop(ctx context.Context) {
 
 // runChecks runs every check once and sends one message with all changes.
 // If sending fails, the old state is kept so the changes are sent next time.
+// Queued alerts (e.g. SSH logins that failed to send) go out first.
 func (d *daemon) runChecks(ctx context.Context, checks []check, st alertState) alertState {
+	d.flushPendingAlerts(ctx)
 	results := make([]checkResult, 0, len(checks))
 	for _, c := range checks {
-		problems, err := c.run(ctx, st.active)
+		out, err := c.run(ctx, st.active)
 		if ctx.Err() != nil {
 			return st
 		}
 		d.logCheckError(c.name, err)
-		results = append(results, checkResult{prefix: c.prefix, problems: problems, err: err})
+		results = append(results, checkResult{prefix: c.prefix, problems: out.problems, resolved: out.resolved, err: err})
 	}
 	alerts, resolved, next := diffState(st, results)
-	if len(alerts) == 0 && len(resolved) == 0 {
-		return next
+	if len(alerts) > 0 || len(resolved) > 0 {
+		if err := d.postAlert(ctx, alertItems(alerts, resolved)...); err != nil {
+			log.Printf("send alerts: %v", err)
+			return st
+		}
 	}
-	if err := d.send(ctx, alertMessage(alerts, resolved)); err != nil {
-		log.Printf("send alerts: %v", err)
-		return st
-	}
+	d.saveAlertState(next)
 	return next
+}
+
+// ── Persistence ────────────────────────────────────────────
+
+var bootIDFile = "/proc/sys/kernel/random/boot_id"
+
+func currentBootID() string {
+	data, _ := os.ReadFile(bootIDFile)
+	return strings.TrimSpace(string(data))
+}
+
+// loadAlertState restores the active problems, so a restart neither repeats
+// them nor forgets to report the ones that cleared meanwhile. After a reboot
+// a still-present reboot-required flag is a new one: it is reported again.
+func (d *daemon) loadAlertState() alertState {
+	st := newAlertState()
+	boot := currentBootID()
+	d.store.read(func(bs *botState) {
+		for k, p := range bs.Alerts {
+			st.active[k] = p.Problem
+			if p.Misses > 0 {
+				st.misses[k] = p.Misses
+			}
+		}
+		if bs.BootID != "" && bs.BootID != boot {
+			if required, _, _ := rebootRequired(); required {
+				delete(st.active, "reboot")
+				delete(st.misses, "reboot")
+			}
+		}
+	})
+	d.store.update(func(bs *botState) { bs.BootID = boot })
+	return st
+}
+
+func (d *daemon) saveAlertState(st alertState) {
+	saved := map[string]savedProblem{}
+	for k, p := range st.active {
+		saved[k] = savedProblem{Problem: p, Misses: st.misses[k]}
+	}
+	var same bool
+	d.store.read(func(bs *botState) {
+		same = reflect.DeepEqual(bs.Alerts, saved) || (len(bs.Alerts) == 0 && len(saved) == 0)
+	})
+	if !same {
+		d.store.update(func(bs *botState) { bs.Alerts = saved })
+	}
+}
+
+// queueAlert keeps an alert that could not be sent; the monitor retries it.
+func (d *daemon) queueAlert(item string) {
+	d.store.update(func(bs *botState) { bs.PendingAlerts = append(bs.PendingAlerts, item) })
+}
+
+func (d *daemon) flushPendingAlerts(ctx context.Context) {
+	var items []string
+	d.store.read(func(bs *botState) { items = append(items, bs.PendingAlerts...) })
+	if len(items) == 0 {
+		return
+	}
+	if err := d.postAlert(ctx, items...); err != nil {
+		log.Printf("send queued alerts: %v", err)
+		return
+	}
+	d.store.update(func(bs *botState) {
+		if len(bs.PendingAlerts) >= len(items) {
+			bs.PendingAlerts = bs.PendingAlerts[len(items):]
+		}
+	})
 }
 
 // logCheckError logs a check error only when it changes, to avoid log spam.
@@ -197,16 +310,58 @@ func (d *daemon) logCheckError(name string, err error) {
 	}
 }
 
-// sendStartup announces the daemon (or a fresh boot), retrying until the
-// network is up. A permanent API error (bad token or chat) is only logged.
-func (d *daemon) sendStartup(ctx context.Context) {
-	msg := "🟢 server-alerts started"
-	if up, err := readUptime(); err == nil && up < bootWindow {
-		msg = "🔄 Server booted (uptime " + formatDuration(up) + ")"
+// startupMessage explains the start from the last heartbeat: the same boot
+// (a service restart) or no history is just "Monitoring is on"; a new boot
+// after a clean stop is a reboot, otherwise a crash or power loss. Downtime
+// runs from the last sign of life to the boot.
+func startupMessage(prev alive, boot string, now time.Time, up time.Duration) string {
+	if prev.Last == 0 || prev.Boot == "" || boot == "" || prev.Boot == boot {
+		return alert("●", "Monitoring is on")
 	}
+	bootTime := now.Add(-up)
+	if prev.Stop != 0 && prev.Stop >= prev.Last {
+		return alert("●", "Server is back online", "down "+formatDown(bootTime.Sub(time.Unix(prev.Stop, 0)))+" · rebooted")
+	}
+	return alert("▲", "Server restarted unexpectedly", "down ~"+formatDown(bootTime.Sub(time.Unix(prev.Last, 0)))+" · power loss or crash")
+}
+
+func formatDown(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "under a minute"
+	case d < time.Hour:
+		return fmt.Sprintf("%d min", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d h %d min", int(d.Hours()), int(d.Minutes())%60)
+	}
+	return fmt.Sprintf("%d d %d h", int(d.Hours())/24, int(d.Hours())%24)
+}
+
+// heartbeat records that the daemon is alive in this boot.
+func (d *daemon) heartbeat(now time.Time) {
+	boot := currentBootID()
+	d.store.update(func(st *botState) { st.Alive.Boot, st.Alive.Last = boot, now.Unix() })
+}
+
+// markCleanStop records a clean shutdown (SIGTERM), so the next boot is
+// reported as a reboot rather than a crash.
+func (d *daemon) markCleanStop(now time.Time) {
+	d.store.update(func(st *botState) { st.Alive.Stop = now.Unix() })
+}
+
+// sendStartup announces the daemon (or why the server was down), retrying
+// until the network is up. A permanent API error (bad token or chat) is only
+// logged.
+func (d *daemon) sendStartup(ctx context.Context) {
+	var prev alive
+	d.store.read(func(st *botState) { prev = st.Alive })
+	up, _ := readUptime()
+	now := time.Now()
+	msg := startupMessage(prev, currentBootID(), now, up)
+	d.store.update(func(st *botState) { st.Alive = alive{Boot: currentBootID(), Last: now.Unix()} })
 	delay := 5 * time.Second
 	for {
-		err := d.send(ctx, msg)
+		err := d.postAlert(ctx, msg)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
@@ -227,21 +382,179 @@ func (d *daemon) sendStartup(ctx context.Context) {
 
 // ── Checks ─────────────────────────────────────────────────
 
+// Disk levels: 1 at the threshold ("almost full"), 2 at 95% ("nearly
+// full"), 3 at 99% or under 1 GiB free on filesystems of 10 GiB or more
+// ("full"). Each is reported once on the way up; the alert resolves below
+// threshold-5%. Inodes use the same levels.
+const (
+	gib           = 1 << 30
+	nearlyFullPct = 95
+	fullPct       = 99
+	bigDiskBytes  = 10 * gib
+	lowFreeBytes  = 1 * gib
+)
+
+func diskLevel(pct int, avail, total uint64, threshold int) int {
+	switch {
+	case pct >= fullPct || (total >= bigDiskBytes && avail < lowFreeBytes):
+		return 3
+	case pct >= nearlyFullPct && pct >= threshold:
+		return 2
+	case pct >= threshold:
+		return 1
+	}
+	return 0
+}
+
+func inodeLevel(pct, threshold int) int {
+	switch {
+	case pct >= fullPct:
+		return 3
+	case pct >= nearlyFullPct && pct >= threshold:
+		return 2
+	case pct >= threshold:
+		return 1
+	}
+	return 0
+}
+
+// levelProblems keeps a problem while its level is above 0 or, once
+// reported, until usage drops below threshold-5 (level 0 then).
+func levelProblem(key string, level, pct, threshold int, active map[string]Problem, make func(level int) Problem) (Problem, bool) {
+	_, was := active[key]
+	if level == 0 && !(was && pct >= threshold-diskHysteresis) {
+		return Problem{}, false
+	}
+	p := make(level)
+	p.Level = level
+	return p, true
+}
+
 func diskProblems(disks []Disk, threshold int, active map[string]Problem) []Problem {
 	var out []Problem
 	for _, dk := range disks {
-		key := "disk:" + dk.Mount
-		_, was := active[key]
-		if dk.UsedPct >= threshold || (was && dk.UsedPct >= threshold-diskHysteresis) {
-			out = append(out, Problem{
-				Key:      key,
-				Alert:    fmt.Sprintf("💾 Disk <code>%s</code>: %d%% used, %s free", esc(dk.Mount), dk.UsedPct, humanBytes(dk.Avail)),
-				Resolved: fmt.Sprintf("✅ Disk <code>%s</code>: usage back below %d%%", esc(dk.Mount), threshold-diskHysteresis),
-			})
+		level := diskLevel(dk.UsedPct, dk.Avail, dk.Total, threshold)
+		if p, ok := levelProblem("disk:"+dk.Mount, level, dk.UsedPct, threshold, active, func(l int) Problem { return diskProblem(dk, l) }); ok {
+			out = append(out, p)
 		}
 	}
 	return out
 }
+
+// diskCheck: resolved texts use the current usage; a disk that vanished is
+// "no longer mounted" rather than "OK again".
+func diskCheck(disks []Disk, threshold int, active map[string]Problem) checkOutput {
+	out := checkOutput{problems: diskProblems(disks, threshold, active), resolved: map[string]string{}}
+	present := map[string]bool{}
+	for _, dk := range disks {
+		present["disk:"+dk.Mount] = true
+		out.resolved["disk:"+dk.Mount] = diskProblem(dk, 0).Resolved
+	}
+	for k := range active {
+		if strings.HasPrefix(k, "disk:") && !present[k] {
+			out.resolved[k] = alert("○", "Disk no longer mounted", strings.TrimPrefix(k, "disk:"))
+		}
+	}
+	return out
+}
+
+// inodeCheck is diskCheck for inode usage (filesystems without inode
+// counts are skipped).
+func inodeCheck(disks []Disk, threshold int, active map[string]Problem) checkOutput {
+	out := checkOutput{resolved: map[string]string{}}
+	present := map[string]bool{}
+	for _, dk := range disks {
+		if dk.Files == 0 {
+			continue
+		}
+		key, pct := "inodes:"+dk.Mount, dk.InodePct()
+		present[key] = true
+		out.resolved[key] = inodeProblem(dk, 0).Resolved
+		if p, ok := levelProblem(key, inodeLevel(pct, threshold), pct, threshold, active, func(l int) Problem { return inodeProblem(dk, l) }); ok {
+			out.problems = append(out.problems, p)
+		}
+	}
+	for k := range active {
+		if strings.HasPrefix(k, "inodes:") && !present[k] {
+			out.resolved[k] = alert("○", "Disk no longer mounted", strings.TrimPrefix(k, "inodes:"))
+		}
+	}
+	return out
+}
+
+// Alert texts: a plain-language headline, then technical details in <code>.
+
+func diskProblem(dk Disk, level int) Problem {
+	sym, head := "▲", "Disk is almost full"
+	switch level {
+	case 2:
+		head = "Disk is nearly full"
+	case 3:
+		sym, head = "✗", "Disk is full"
+	}
+	return Problem{
+		Key:      "disk:" + dk.Mount,
+		Alert:    alert(sym, head, fmt.Sprintf("%s · %d%% used · %s free", dk.Mount, dk.UsedPct, humanBytes(dk.Avail))),
+		Resolved: alert("✓", "Disk space is OK again", fmt.Sprintf("%s · %d%% used", dk.Mount, dk.UsedPct)),
+	}
+}
+
+func inodeProblem(dk Disk, level int) Problem {
+	sym, head := "▲", "Disk is running out of inodes"
+	switch level {
+	case 2:
+		head = "Disk is nearly out of inodes"
+	case 3:
+		sym, head = "✗", "Disk is out of inodes"
+	}
+	return Problem{
+		Key:      "inodes:" + dk.Mount,
+		Alert:    alert(sym, head, fmt.Sprintf("%s · %d%% inodes used", dk.Mount, dk.InodePct())),
+		Resolved: alert("✓", "Inodes are OK again", fmt.Sprintf("%s · %d%% inodes used", dk.Mount, dk.InodePct())),
+	}
+}
+
+// unitProblem: failed units resolve after unitGrace clean checks (timers
+// flap between failed and inactive); "no longer failed" because a reset or a
+// finished oneshot clears it too.
+func unitProblem(u string) Problem {
+	what, logs := "A unit", "/logs "+u
+	if strings.HasSuffix(u, ".service") {
+		what, logs = "A service", "/logs "+strings.TrimSuffix(u, ".service")
+	}
+	thing := strings.ToLower(what[2:])
+	return Problem{
+		Key:        "unit:" + u,
+		Alert:      alert("✗", what+" has failed", u, logs),
+		Resolved:   alert("✓", strings.ToUpper(thing[:1])+thing[1:]+" is no longer failed", u),
+		ClearAfter: unitGrace,
+	}
+}
+
+func rebootProblem(pkgs []string) Problem {
+	return Problem{
+		Key:      "reboot",
+		Alert:    alert("↯", "Reboot needed to finish updates", fitList(pkgs, ", ", 32)),
+		Resolved: alert("✓", "Reboot no longer needed"),
+	}
+}
+
+func dockerProblem(name string, restarting bool) Problem {
+	if restarting {
+		return Problem{
+			Key:      "docker:restarting:" + name,
+			Alert:    alert("▲", "Container keeps restarting", name),
+			Resolved: alert("✓", "Container is stable again", name),
+		}
+	}
+	return Problem{
+		Key:      "docker:unhealthy:" + name,
+		Alert:    alert("▲", "Container is unhealthy", name),
+		Resolved: alert("✓", "Container is healthy again", name),
+	}
+}
+
+func containerStopped(name string) string { return alert("○", "Container stopped", name) }
 
 func checkUnits(ctx context.Context, _ map[string]Problem) ([]Problem, error) {
 	units, err := failedUnits(ctx)
@@ -250,11 +563,7 @@ func checkUnits(ctx context.Context, _ map[string]Problem) ([]Problem, error) {
 	}
 	out := make([]Problem, 0, len(units))
 	for _, u := range units {
-		out = append(out, Problem{
-			Key:      "unit:" + u,
-			Alert:    "❌ Failed unit: <code>" + esc(u) + "</code>",
-			Resolved: "✅ Unit <code>" + esc(u) + "</code> is no longer failed",
-		})
+		out = append(out, unitProblem(u))
 	}
 	return out, nil
 }
@@ -264,41 +573,73 @@ func checkReboot(_ context.Context, _ map[string]Problem) ([]Problem, error) {
 	if err != nil || !required {
 		return nil, err
 	}
-	alert := "🔄 Reboot required"
-	if len(pkgs) > 0 {
-		alert += ": <code>" + esc(joinCapped(pkgs, 10, ", ")) + "</code>"
-	}
-	return []Problem{{Key: "reboot", Alert: alert, Resolved: "✅ Reboot no longer required"}}, nil
+	return []Problem{rebootProblem(pkgs)}, nil
 }
 
-func checkDocker(ctx context.Context, _ map[string]Problem) ([]Problem, error) {
+// restartTrack follows a container's RestartCount between checks.
+type restartTrack struct {
+	count, quiet int
+}
+
+// checkDocker reports running containers that are unhealthy (stopped ones
+// keep their last health status) and crash loops (RestartCount growing).
+func (d *daemon) checkDocker(ctx context.Context, active map[string]Problem) (checkOutput, error) {
 	if !hasCommand("docker") {
-		return nil, nil
+		return checkOutput{}, nil
 	}
-	unhealthy, err := dockerNames(ctx, "health=unhealthy")
+	states, err := dockerStates(ctx)
 	if err != nil {
-		return nil, err
+		return checkOutput{}, err
 	}
-	restarting, err := dockerNames(ctx, "status=restarting")
-	if err != nil {
-		return nil, err
+	if d.restarts == nil {
+		d.restarts = map[string]restartTrack{}
 	}
-	var out []Problem
-	for _, n := range unhealthy {
-		out = append(out, Problem{
-			Key:      "docker:unhealthy:" + n,
-			Alert:    "🐳 Container <code>" + esc(n) + "</code> is unhealthy",
-			Resolved: "✅ Container <code>" + esc(n) + "</code> is no longer unhealthy",
-		})
+	return dockerCheck(states, d.restarts, active), nil
+}
+
+// dockerCheck is the pure part of checkDocker; tracks is updated in place.
+func dockerCheck(states []containerState, tracks map[string]restartTrack, active map[string]Problem) checkOutput {
+	out := checkOutput{resolved: map[string]string{}}
+	seen := map[string]bool{}
+	for _, c := range states {
+		seen[c.Name] = true
+		if c.Running && c.Health == "unhealthy" {
+			out.problems = append(out.problems, dockerProblem(c.Name, false))
+		} else if !c.Running {
+			out.resolved["docker:unhealthy:"+c.Name] = containerStopped(c.Name)
+		}
+		prev, known := tracks[c.Name]
+		switch {
+		case !known:
+			prev = restartTrack{count: c.Restarts, quiet: restartingGrace} // baseline
+		case c.Restarts > prev.count:
+			prev = restartTrack{count: c.Restarts}
+		default:
+			prev.quiet++
+		}
+		tracks[c.Name] = prev
+		key := "docker:restarting:" + c.Name
+		_, wasActive := active[key]
+		switch {
+		case prev.quiet < restartingGrace || (wasActive && c.Restarting):
+			out.problems = append(out.problems, dockerProblem(c.Name, true))
+		case wasActive && !c.Running:
+			out.resolved[key] = containerStopped(c.Name)
+		}
 	}
-	for _, n := range restarting {
-		out = append(out, Problem{
-			Key:      "docker:restarting:" + n,
-			Alert:    "🐳 Container <code>" + esc(n) + "</code> is restarting",
-			Resolved: "✅ Container <code>" + esc(n) + "</code> is no longer restarting",
-			// A crash loop is "running" between restarts; don't flap.
-			ClearAfter: restartingGrace,
-		})
+	for name := range tracks {
+		if !seen[name] {
+			delete(tracks, name)
+		}
 	}
-	return out, nil
+	for k := range active {
+		if !strings.HasPrefix(k, "docker:") {
+			continue
+		}
+		name := k[strings.LastIndex(k, ":")+1:]
+		if !seen[name] {
+			out.resolved[k] = containerStopped(name) // removed
+		}
+	}
+	return out
 }

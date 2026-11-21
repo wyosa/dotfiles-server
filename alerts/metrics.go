@@ -121,6 +121,30 @@ func parseNetDev(s string) map[string][2]uint64 {
 	return out
 }
 
+var sysClassNet = "/sys/class/net"
+
+// countedIfaces picks the interfaces whose traffic counts: physical NICs
+// (they have a device link), so tunnels and bridges (tailscale0, wg0, br-*,
+// vmbr0, cni0, …) are not counted twice. Without any (containers), it falls
+// back to excluding the usual virtual names.
+func countedIfaces(names []string) map[string]bool {
+	out := map[string]bool{}
+	for _, n := range names {
+		if _, err := os.Stat(filepath.Join(sysClassNet, n, "device")); err == nil {
+			out[n] = true
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, n := range names {
+		if netIfaceIncluded(n) {
+			out[n] = true
+		}
+	}
+	return out
+}
+
 // netIfaceIncluded skips loopback and container/VM bridges (their traffic is
 // already counted on the physical interface).
 func netIfaceIncluded(name string) bool {
@@ -192,9 +216,14 @@ func (s *sampler) sample(now time.Time) (Sample, bool, error) {
 
 	smp := Sample{T: now.Unix(), CPU: cpuPercent(prevCPU, cpu)}
 	var rx, tx uint64
+	names := make([]string, 0, len(net))
+	for name := range net {
+		names = append(names, name)
+	}
+	counted := countedIfaces(names)
 	for name, cur := range net {
 		prev, ok := prevNet[name]
-		if !ok || !netIfaceIncluded(name) {
+		if !ok || !counted[name] {
 			continue
 		}
 		if cur[0] >= prev[0] {
@@ -279,8 +308,12 @@ func (d *daemon) metricsLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			d.heartbeat(now)
 			smp, ok, err := s.sample(now)
 			if err == nil && ok {
+				d.lastMu.Lock()
+				d.last = smp
+				d.lastMu.Unlock()
 				err = appendSample(d.cfg.MetricsDir, smp)
 			}
 			logErr(err)
@@ -318,7 +351,7 @@ type rangeSpec struct {
 
 var rangeSpecs = []rangeSpec{
 	{Name: "1h", Points: 60, Step: time.Minute, Title: "last hour"},
-	{Name: "24h", Points: 96, Step: 15 * time.Minute, Title: "last 24 hours"},
+	{Name: "24h", Points: 96, Step: 15 * time.Minute, Title: "last 24 h"},
 	{Name: "7d", Points: 84, Step: 2 * time.Hour, Title: "last 7 days"},
 }
 
@@ -342,6 +375,8 @@ func findRange(name string) (rangeSpec, bool) {
 
 type seriesStats struct {
 	Samples        int
+	LastT          int64   // newest sample
+	CPUNow, MemNow float64 // values of the newest sample
 	CPUAvg, CPUMax float64
 	MemAvg, MemMax float64
 	NetAvg, NetMax float64 // rx+tx, bytes/s
@@ -387,6 +422,9 @@ func loadSeries(dir string, spec rangeSpec, now time.Time) Series {
 			st.CPUAvg += smp.CPU
 			st.MemAvg += smp.Mem
 			st.NetAvg += net
+			if smp.T >= st.LastT {
+				st.LastT, st.CPUNow, st.MemNow = smp.T, smp.CPU, smp.Mem
+			}
 			st.CPUMax = math.Max(st.CPUMax, smp.CPU)
 			st.MemMax = math.Max(st.MemMax, smp.Mem)
 			st.NetMax = math.Max(st.NetMax, net)
@@ -419,4 +457,20 @@ func seriesMax(vals []float64) float64 {
 		}
 	}
 	return m
+}
+
+// currentCPU is the CPU usage of the newest sample, if it is recent.
+func (d *daemon) currentCPU() (float64, bool) {
+	d.lastMu.Lock()
+	last := d.last
+	d.lastMu.Unlock()
+	if time.Since(time.Unix(last.T, 0)) < 3*time.Minute {
+		return last.CPU, true
+	}
+	spec, _ := findRange("1h")
+	s := loadSeries(d.cfg.MetricsDir, spec, time.Now())
+	if s.Stats.Samples > 0 && time.Since(time.Unix(s.Stats.LastT, 0)) < 5*time.Minute {
+		return s.Stats.CPUNow, true
+	}
+	return 0, false
 }

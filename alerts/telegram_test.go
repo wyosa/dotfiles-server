@@ -198,7 +198,7 @@ func TestTruncateMessage(t *testing.T) {
 	if truncateMessage(short, telegramMaxLen) != short {
 		t.Error("short message changed")
 	}
-	long := formatMessage("srv", "<pre>"+strings.Repeat("😀 a &amp; b\n", 1000)+"</pre>")
+	long := alertText("<pre>" + strings.Repeat("😀 a &amp; b\n", 1000) + "</pre>")
 	got := truncateMessage(long, telegramMaxLen)
 	if n := utf16Len(got); n > telegramMaxLen {
 		t.Errorf("length %d > %d", n, telegramMaxLen)

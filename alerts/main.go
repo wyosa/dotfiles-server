@@ -28,6 +28,8 @@ Usage:
 Commands:
   run               run the daemon: alerts, SSH logins, bot commands
   send [TEXT...]    send TEXT (or stdin) to the chat; -html sends raw Telegram HTML
+  event KIND [k=v]  send a formatted alert from a hook: ban, backup-failed
+                    (see server-alerts event -h)
   whoami            check TG_BOT_TOKEN and print the bot's @username
   chats             list chats that wrote to the bot (to find TG_CHAT_ID)
   upgrades-report   report the last unattended-upgrades run [-log PATH]
@@ -63,6 +65,8 @@ func realMain(args []string) int {
 		return cmdRun(rest)
 	case "send":
 		return cmdSend(rest)
+	case "event":
+		return cmdEvent(rest)
 	case "whoami":
 		return cmdWhoami(rest)
 	case "chats":
@@ -135,10 +139,15 @@ func cmdRun(args []string) int {
 			f(ctx)
 		}()
 	}
+	d.resumeBackupWatch(ctx)
 	start(d.monitorLoop)
 	start(d.metricsLoop)
+	start(d.ttlLoop)
 	if cfg.SSHLogin {
 		start(d.watchSSH)
+	}
+	if cfg.OOM {
+		start(d.watchOOM)
 	}
 	if cfg.Commands {
 		start(d.pollCommands)
@@ -148,6 +157,7 @@ func cmdRun(args []string) int {
 	log.Print("stopping")
 	wg.Wait()
 	d.tasks.Wait()
+	d.markCleanStop(time.Now())
 	return 0
 }
 
@@ -187,7 +197,7 @@ func cmdSend(args []string) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := newTelegram(cfg).SendMessage(ctx, cfg.ChatID, formatMessage(cfg.ServerName, text)); err != nil {
+	if err := sendOneShotAlert(ctx, cfg, text); err != nil {
 		fail(err)
 		return 1
 	}
@@ -249,7 +259,7 @@ func cmdStatus(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	body := renderStatus(collectStatus(ctx), plainFmt, cfg.DiskPercent)
-	fmt.Printf("🖥 %s\n%s\n", cfg.ServerName, body)
+	fmt.Printf("⌂ %s\n\n%s\n", cfg.ServerName, body)
 	return 0
 }
 
@@ -294,4 +304,21 @@ func cmdWidgetPreview(args []string) int {
 	}
 	fmt.Print(html)
 	return 0
+}
+
+// sendOneShotAlert sends an alert from a one-shot process (send,
+// upgrades-report) with a Dismiss button. With ALERT_TTL its deletion is
+// handed to the daemon through the spool directory.
+func sendOneShotAlert(ctx context.Context, cfg *Config, body string) error {
+	m, err := newTelegram(cfg).Send(ctx, cfg.ChatID, alertText(body), closeKeyboard("✕ Dismiss"))
+	if err != nil {
+		return err
+	}
+	if cfg.AlertTTL > 0 {
+		t := tracked{Chat: cfg.ChatID, ID: m.MessageID, Kind: kindAlert, Deadline: time.Now().Add(cfg.AlertTTL).Unix()}
+		if err := spoolAlert(cfg.StateDir, t); err != nil {
+			log.Printf("warning: cannot schedule deletion: %v", err)
+		}
+	}
+	return nil
 }

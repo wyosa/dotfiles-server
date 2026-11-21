@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -12,9 +11,8 @@ import (
 )
 
 const (
-	defaultUpgradesLog   = "/var/log/unattended-upgrades/unattended-upgrades.log"
-	defaultUpgradesState = "/var/lib/server-alerts/upgrades-last-run"
-	maxErrorLines        = 10
+	defaultUpgradesLog = "/var/log/unattended-upgrades/unattended-upgrades.log"
+	upgradesStateFile  = "upgrades-last-run" // in STATE_DIR
 )
 
 // upgradeRun is the last run found in unattended-upgrades.log.
@@ -61,47 +59,31 @@ func parseUpgradeRun(data string) (upgradeRun, bool) {
 	return r, true
 }
 
-// message returns the report body, or false when there is nothing to report.
-func (r upgradeRun) message(reboot bool) (string, bool) {
+// message returns the report alert, or false when there is nothing to report.
+// A pending reboot is not mentioned: the daemon's own alert covers it.
+func (r upgradeRun) message() (string, bool) {
 	if r.DryRun {
 		return "", false
 	}
-	var b strings.Builder
+	pkgs := fitList(r.Packages, " ", 32)
+	firstErr := ""
+	if len(r.Errors) > 0 {
+		firstErr = clip(r.Errors[0], 34)
+	}
+	var text string
 	switch {
+	case len(r.Packages) > 0 && len(r.Errors) > 0:
+		text = alert("▲", "Some updates failed", pkgs, firstErr)
+	case len(r.Packages) > 0 && r.Success:
+		text = alert("↓", "Security updates installed", pkgs)
 	case len(r.Packages) > 0:
-		fmt.Fprintf(&b, "📦 Unattended upgrades: %s\n<code>%s</code>\n", plural(len(r.Packages), "package"), esc(strings.Join(r.Packages, " ")))
-		switch {
-		case len(r.Errors) > 0:
-			b.WriteString("⚠️ Errors:\n" + errorBlock(r.Errors))
-		case r.Success:
-			b.WriteString("✅ All upgrades installed")
-		default:
-			b.WriteString("⚠️ The run did not report completion (interrupted?)")
-		}
+		text = alert("▲", "Updates did not finish", pkgs)
 	case len(r.Errors) > 0:
-		b.WriteString("⚠️ Unattended upgrades failed:\n" + errorBlock(r.Errors))
+		text = alert("▲", "Updates failed", firstErr)
 	default:
 		return "", false
 	}
-	if reboot {
-		b.WriteString("\n🔄 Reboot required")
-	}
-	return b.String(), true
-}
-
-func errorBlock(errs []string) string {
-	shown := errs
-	if len(shown) > maxErrorLines {
-		shown = shown[len(shown)-maxErrorLines:]
-	}
-	lines := make([]string, len(shown))
-	for i, e := range shown {
-		if len(e) > 300 {
-			e = e[:300] + "…"
-		}
-		lines[i] = e
-	}
-	return "<pre>" + esc(strings.Join(lines, "\n")) + "</pre>"
+	return text, true
 }
 
 func readReportedRun(path string) string {
@@ -122,7 +104,7 @@ func writeReportedRun(path, start string) error {
 func cmdUpgradesReport(args []string) int {
 	c := newCLI("upgrades-report")
 	logPath := c.fs.String("log", defaultUpgradesLog, "unattended-upgrades log file")
-	statePath := c.fs.String("state", defaultUpgradesState, "file remembering the last reported run (empty: report every time)")
+	statePath := c.fs.String("state", "", "file remembering the last reported run (default STATE_DIR/"+upgradesStateFile+"; off: report every time)")
 	cfg, code := c.parse(args)
 	if cfg == nil {
 		return code
@@ -140,10 +122,15 @@ func cmdUpgradesReport(args []string) int {
 	if !ok {
 		return 0
 	}
-	reboot, _, _ := rebootRequired()
-	body, ok := run.message(reboot)
+	body, ok := run.message()
 	if !ok {
 		return 0
+	}
+	switch *statePath {
+	case "":
+		*statePath = filepath.Join(cfg.StateDir, upgradesStateFile)
+	case "off":
+		*statePath = ""
 	}
 	if *statePath != "" && readReportedRun(*statePath) == run.Start {
 		return 0 // this run was already reported
@@ -155,7 +142,7 @@ func cmdUpgradesReport(args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := newTelegram(cfg).SendMessage(ctx, cfg.ChatID, formatMessage(cfg.ServerName, body)); err != nil {
+	if err := sendOneShotAlert(ctx, cfg, body); err != nil {
 		fail(err)
 		return 1
 	}

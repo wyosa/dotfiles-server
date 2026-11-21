@@ -11,7 +11,10 @@ func TestPendingStore(t *testing.T) {
 	s := newPendingStore()
 	now := time.Now()
 	a := action{kind: actUnban, arg: "1.2.3.4"}
-	nonce := s.add(a, 42, now)
+	nonce, expires := s.add(a, 42, "bans", now)
+	if !expires.Equal(now.Add(confirmTTL)) {
+		t.Fatalf("expires %v", expires)
+	}
 	if len(nonce) != 16 {
 		t.Fatalf("nonce %q", nonce)
 	}
@@ -19,18 +22,32 @@ func TestPendingStore(t *testing.T) {
 		t.Fatal("other user must not take it")
 	}
 	got, st := s.take(nonce, 42, now)
-	if st != takeOK || got != a {
+	if st != takeOK || got.action != a || got.ret != "bans" {
 		t.Fatalf("take = %v %v", got, st)
 	}
-	if _, st := s.take(nonce, 42, now); st != takeMissing {
-		t.Fatal("nonce must be single-use")
+	// A double tap finds the tombstone: "already running", no second run.
+	if _, st := s.take(nonce, 42, now); st != takeUsed {
+		t.Fatal("a confirmed nonce must report takeUsed")
 	}
-	old := s.add(a, 42, now)
+	if _, st := s.cancel(nonce, 42, now); st != takeUsed {
+		t.Fatal("cancel after confirm must not succeed")
+	}
+	c, _ := s.add(a, 42, "", now)
+	if _, st := s.cancel(c, 77, now); st != takeWrongUser {
+		t.Fatal("other user must not cancel")
+	}
+	if _, st := s.cancel(c, 42, now); st != takeOK {
+		t.Fatal("cancel")
+	}
+	if _, st := s.take(c, 42, now); st != takeMissing {
+		t.Fatal("cancelled nonce must be gone")
+	}
+	old, _ := s.add(a, 42, "", now)
 	if _, st := s.take(old, 42, now.Add(confirmTTL+time.Second)); st != takeMissing {
 		t.Fatal("expired nonce accepted")
 	}
-	s.add(a, 1, now)
-	s.add(a, 1, now.Add(confirmTTL+time.Minute)) // sweeps the expired one
+	s.add(a, 1, "", now)
+	s.add(a, 1, "", now.Add(confirmTTL+time.Minute)) // sweeps the expired one
 	if len(s.items) != 1 {
 		t.Errorf("expired items not swept: %d", len(s.items))
 	}
@@ -49,6 +66,7 @@ func TestActionValidation(t *testing.T) {
 	}
 	bad := []action{
 		{kind: actRestartUnit, arg: "-H"}, {kind: actRestartUnit, arg: "a;rm -rf /"}, {kind: actRestartUnit, arg: ""},
+		{kind: actRestartUnit, arg: "poweroff.target"}, {kind: actRestartUnit, arg: "rescue.target"}, {kind: actRestartUnit, arg: "backup.timer"},
 		{kind: actRestartUnit, arg: "a b"}, {kind: actRestartContainer, arg: "-x"}, {kind: actRestartContainer, arg: "$(id)"},
 		{kind: actUnban, arg: "1.2.3"}, {kind: actUnban, arg: "example.com"}, {kind: "rm"},
 	}
@@ -68,8 +86,8 @@ func TestActionValidation(t *testing.T) {
 func TestActionCallbackData(t *testing.T) {
 	for _, a := range []action{{kind: actReboot}, {kind: actRestartUnit, arg: "nginx.service"}, {kind: actUnban, arg: "2001:db8::1"}, {kind: actBackup}} {
 		data := a.callbackData()
-		back, ok := actionFromCallback(data)
-		if !ok || back != a {
+		back, ok := actionFromCallback(strings.TrimPrefix(data, "a:"))
+		if !strings.HasPrefix(data, "a:") || !ok || back != a {
 			t.Errorf("%v → %q → %v", a, data, back)
 		}
 	}
@@ -104,7 +122,7 @@ func TestParsers(t *testing.T) {
 	if !reflect.DeepEqual(ps, want) {
 		t.Errorf("parsePS = %+v", ps)
 	}
-	if tbl := procTable(ps); !strings.Contains(tbl, "dockerd") || !strings.Contains(tbl, "84.0M") {
+	if tbl := strings.Join(procTable(ps), "\n"); !strings.Contains(tbl, "dockerd") || !strings.Contains(tbl, "84.0M") {
 		t.Errorf("table:\n%s", tbl)
 	}
 
