@@ -1,133 +1,290 @@
 #!/bin/bash
 set -e
 
-echo "⚙️  System configuration..."
-echo ""
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$SCRIPT_DIR/lib/common.sh"
+
+SWAP_FILE=/swapfile
+SYSCTL_FILE=/etc/sysctl.d/99-dotfiles-server.conf
+JOURNALD_FILE=/etc/systemd/journald.conf.d/99-dotfiles-server.conf
+CLOUD_INIT_FILE=/etc/cloud/cloud.cfg.d/99-dotfiles-server.cfg
+LOCALE=en_US.UTF-8
+
+has_locale() { locale -a 2>/dev/null | grep -qix 'en_US\.utf-\?8'; }
 
 # ── Timezone ───────────────────────────────────────────────
-echo "🕐 Timezone setup"
-CURRENT_TZ=$(timedatectl show --property=Timezone --value 2>/dev/null || echo "unknown")
-echo "   Current: $CURRENT_TZ"
-echo ""
-echo "   Common timezones:"
-echo "   1) Europe/Moscow"
-echo "   2) Europe/London"
-echo "   3) Europe/Berlin"
-echo "   4) America/New_York"
-echo "   5) America/Los_Angeles"
-echo "   6) Asia/Tokyo"
-echo "   7) UTC"
-echo "   8) Custom"
-echo ""
-read -rp "Select timezone [1-8] (Enter to skip): " tz_choice
+setup_timezone() {
+   local choice
+   echo "🕐 Timezone (current: $(timedatectl show --property=Timezone --value 2>/dev/null || echo unknown))"
+   if [ -z "${TIMEZONE+x}" ] && [ "$NONINTERACTIVE" != 1 ]; then
+      echo "   1) Europe/Moscow  2) Europe/London    3) Europe/Berlin"
+      echo "   4) America/New_York  5) America/Los_Angeles  6) Asia/Tokyo"
+      echo "   7) UTC  8) Custom"
+      read -rp "   Select [1-8] (Enter to skip): " choice || choice=""
+      case "$choice" in
+         1) TIMEZONE="Europe/Moscow" ;;
+         2) TIMEZONE="Europe/London" ;;
+         3) TIMEZONE="Europe/Berlin" ;;
+         4) TIMEZONE="America/New_York" ;;
+         5) TIMEZONE="America/Los_Angeles" ;;
+         6) TIMEZONE="Asia/Tokyo" ;;
+         7) TIMEZONE="UTC" ;;
+         8) read -rp "   Timezone (e.g. Europe/Paris): " TIMEZONE || TIMEZONE="" ;;
+         *) TIMEZONE="" ;;
+      esac
+   fi
 
-case "$tz_choice" in
-   1) NEW_TZ="Europe/Moscow" ;;
-   2) NEW_TZ="Europe/London" ;;
-   3) NEW_TZ="Europe/Berlin" ;;
-   4) NEW_TZ="America/New_York" ;;
-   5) NEW_TZ="America/Los_Angeles" ;;
-   6) NEW_TZ="Asia/Tokyo" ;;
-   7) NEW_TZ="UTC" ;;
-   8)
-      read -rp "   Enter timezone (e.g. Europe/Paris): " NEW_TZ
-      ;;
-   *)
-      NEW_TZ=""
+   if [ -z "${TIMEZONE:-}" ]; then
       echo "   ⏭️  Skipped"
-      ;;
-esac
-
-if [ -n "$NEW_TZ" ]; then
-   sudo timedatectl set-timezone "$NEW_TZ"
-   echo "   ✅ Timezone set to $NEW_TZ"
-fi
-
-echo ""
+      return 0
+   fi
+   # Minimal images ship without zoneinfo.
+   apt_install tzdata
+   if [ ! -f "/usr/share/zoneinfo/$TIMEZONE" ]; then
+      err "Unknown timezone: $TIMEZONE (see timedatectl list-timezones)"
+      return 1
+   else
+      sudo timedatectl set-timezone "$TIMEZONE"
+      echo "   ✅ Timezone set to $TIMEZONE"
+   fi
+}
 
 # ── Hostname ───────────────────────────────────────────────
-echo "🏷️  Hostname"
-CURRENT_HOST=$(hostname)
-echo "   Current: $CURRENT_HOST"
-read -rp "   New hostname (Enter to keep): " NEW_HOST
+setup_hostname() {
+   local current short
+   current=$(hostname)
+   echo "🏷️  Hostname (current: $current)"
+   ask NEW_HOSTNAME "   New hostname (Enter to keep)"
 
-if [ -n "$NEW_HOST" ] && [ "$NEW_HOST" != "$CURRENT_HOST" ]; then
-   sudo hostnamectl set-hostname "$NEW_HOST"
-   # update /etc/hosts — replace the 127.0.1.1 entry (no regex on hostname)
-   if grep -qE '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
-      sudo sed -i -E "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t$NEW_HOST/" /etc/hosts
-   else
-      echo "127.0.1.1 $NEW_HOST" | sudo tee -a /etc/hosts >/dev/null
+   if [ -z "$NEW_HOSTNAME" ] || [ "$NEW_HOSTNAME" = "$current" ]; then
+      echo "   ⏭️  Kept $current"
+      return 0
    fi
-   echo "   ✅ Hostname set to $NEW_HOST"
-else
-   echo "   ⏭️  Kept $CURRENT_HOST"
-fi
+   # RFC 1123 labels; also keeps sed below free of special characters.
+   if [[ ! "$NEW_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+      err "Invalid hostname: $NEW_HOSTNAME (letters, digits, '-', dot-separated)"
+      return 1
+   fi
 
-echo ""
+   sudo hostnamectl set-hostname "$NEW_HOSTNAME"
+   short=${NEW_HOSTNAME%%.*}
+   [ "$short" = "$NEW_HOSTNAME" ] && short=""
+   if grep -qE '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+      sudo sed -i -E "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t$NEW_HOSTNAME${short:+ $short}/" /etc/hosts
+   else
+      printf '127.0.1.1\t%s%s\n' "$NEW_HOSTNAME" "${short:+ $short}" | sudo tee -a /etc/hosts >/dev/null
+   fi
+   # cloud-init would put the provider's hostname back on the next boot.
+   if [ -d /etc/cloud/cloud.cfg.d ]; then
+      printf '# Managed by dotfiles-server: hostname set by scripts/system.sh\npreserve_hostname: true\nmanage_etc_hosts: false\n' |
+         sudo tee "$CLOUD_INIT_FILE" >/dev/null
+   fi
+   echo "   ✅ Hostname set to $NEW_HOSTNAME"
+}
 
 # ── Swap ───────────────────────────────────────────────────
-echo "💾 Swap"
-CURRENT_SWAP=$(swapon --show --noheadings 2>/dev/null | wc -l)
-TOTAL_RAM_MB=$(free -m | awk '/^Mem:/{print $2}')
-
-if [ "$CURRENT_SWAP" -gt 0 ]; then
-   echo "   Swap already configured:"
-   swapon --show
-   read -rp "   Recreate swap? [y/N]: " swap_recreate
-   if [[ ! "$swap_recreate" =~ ^[Yy]$ ]]; then
-      echo "   ⏭️  Skipped"
-      SWAP_SIZE=""
-   else
-      sudo swapoff -a
-      # disable old swap entries in fstab so stale ones don't break boot
-      sudo sed -i -E '/^[[:space:]]*[^#[:space:]]+[[:space:]]+none[[:space:]]+swap[[:space:]]/s/^/# /' /etc/fstab
-      SWAP_SIZE="$((TOTAL_RAM_MB < 4096 ? TOTAL_RAM_MB : 4096))M"
+create_swapfile() {
+   local mb=$1
+   if swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$SWAP_FILE"; then
+      sudo swapoff "$SWAP_FILE"
    fi
-else
-   SUGGESTED_SWAP=$((TOTAL_RAM_MB < 4096 ? TOTAL_RAM_MB : 4096))
-   echo "   No swap configured (RAM: ${TOTAL_RAM_MB}M)"
-   echo "   Recommended: ${SUGGESTED_SWAP}M (min(RAM, 4G) is usually enough for servers)"
-   read -rp "   Swap size in MB (Enter to skip, e.g. $SUGGESTED_SWAP): " SWAP_SIZE
-fi
+   # fallocate never shrinks an existing file — start from scratch.
+   sudo rm -f "$SWAP_FILE"
+   echo "   Creating ${mb}M swap at $SWAP_FILE..."
+   if ! { sudo fallocate -l "${mb}M" "$SWAP_FILE" && sudo chmod 600 "$SWAP_FILE" &&
+          sudo mkswap "$SWAP_FILE" >/dev/null && sudo swapon "$SWAP_FILE"; } 2>/dev/null; then
+      # Some filesystems reject fallocate'd swap files ("has holes").
+      sudo rm -f "$SWAP_FILE"
+      sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="$mb" status=progress
+      sudo chmod 600 "$SWAP_FILE"
+      sudo mkswap "$SWAP_FILE" >/dev/null
+      sudo swapon "$SWAP_FILE"
+   fi
 
-if [ -n "$SWAP_SIZE" ]; then
-   # normalize: ensure M suffix
-   [[ "$SWAP_SIZE" =~ ^[0-9]+$ ]] && SWAP_SIZE="${SWAP_SIZE}M"
-
-   SWAP_FILE="/swapfile"
-   echo "   Creating ${SWAP_SIZE} swap..."
-   sudo fallocate -l "$SWAP_SIZE" "$SWAP_FILE" 2>/dev/null || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count="${SWAP_SIZE%M}" status=progress
-   sudo chmod 600 "$SWAP_FILE"
-   sudo mkswap "$SWAP_FILE"
-   sudo swapon "$SWAP_FILE"
-
-   # persist across reboots
+   # Persist: drop entries commented out by earlier recreations, add ours.
+   sudo sed -i -E "\|^# ${SWAP_FILE}[[:space:]]|d" /etc/fstab
    if ! grep -qE "^${SWAP_FILE}[[:space:]]" /etc/fstab; then
       echo "$SWAP_FILE none swap sw 0 0" | sudo tee -a /etc/fstab >/dev/null
    fi
 
-   # swappiness
-   sudo sysctl vm.swappiness=10
-   if ! grep -q "vm.swappiness" /etc/sysctl.conf; then
-      echo "vm.swappiness=10" | sudo tee -a /etc/sysctl.conf >/dev/null
+   # /etc/sysctl.conf is not read on Debian 13 — use sysctl.d.
+   sudo install -d -m 755 /etc/sysctl.d
+   echo 'vm.swappiness=10' | sudo tee "$SYSCTL_FILE" >/dev/null
+   sudo sysctl -q -w vm.swappiness=10
+}
+
+setup_swap() {
+   local ram_mb suggested mb free_mb recreate=0
+   ram_mb=$(free -m | awk '/^Mem:/{print $2}')
+   suggested=$((ram_mb < 4096 ? ram_mb : 4096))
+   echo "💾 Swap (RAM: ${ram_mb}M)"
+
+   if [ -n "$(swapon --show --noheadings 2>/dev/null)" ]; then
+      swapon --show | sed 's/^/   /'
+      ask_yn SWAP_RECREATE "   Recreate swap?" n
+      if [ "$SWAP_RECREATE" != 1 ]; then
+         echo "   ⏭️  Skipped"
+         return 0
+      fi
+      recreate=1
    fi
 
-   echo "   ✅ Swap created:"
-   swapon --show
-fi
+   ask SWAP_MB "   Swap size in MB (Enter to skip, recommended: $suggested)"
+   mb=${SWAP_MB:-}
+   if [[ "$mb" =~ ^([0-9]+)[Gg]$ ]]; then
+      mb=$((BASH_REMATCH[1] * 1024))
+   fi
+   mb=${mb%[Mm]}
+   if [ -z "$mb" ] || [ "$mb" = 0 ]; then
+      echo "   ⏭️  Skipped"
+      return 0
+   fi
+   if [[ ! "$mb" =~ ^[0-9]+$ ]]; then
+      err "Invalid swap size: $SWAP_MB (use MB, e.g. 2048, or 2G)"
+      return 1
+   fi
+   free_mb=$(df -Pm / | awk 'NR == 2 {print $4}')
+   if [ "$recreate" = 0 ] && [ "$free_mb" -lt $((mb + 512)) ]; then
+      err "Not enough disk space for ${mb}M swap (${free_mb}M free on /)"
+      return 1
+   fi
 
-echo ""
+   if [ "$recreate" = 1 ]; then
+      sudo swapoff -a
+      # disable old swap entries in fstab so stale ones don't break boot
+      sudo sed -i -E '/^[[:space:]]*[^#[:space:]]+[[:space:]]+none[[:space:]]+swap[[:space:]]/s/^/# /' /etc/fstab
+   fi
+   create_swapfile "$mb"
+   echo "   ✅ Swap:"
+   swapon --show | sed 's/^/   /'
+}
 
-# ── Verification ───────────────────────────────────────────
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "🔍 Current system state"
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
-echo "   🕐 Timezone:  $(timedatectl show --property=Timezone --value 2>/dev/null || echo 'unknown')"
-echo "   🏷️  Hostname:  $(hostname)"
-echo "   💾 Swap:"
-swapon --show --noheadings 2>/dev/null | while read -r line; do echo "      $line"; done
-[ "$(swapon --show --noheadings 2>/dev/null | wc -l)" -eq 0 ] && echo "      (none)"
-echo ""
-echo "🎉 System configuration done!"
+# ── Locale ─────────────────────────────────────────────────
+setup_locale() {
+   echo "🌐 Locale $LOCALE"
+   if has_locale; then
+      echo "   ✅ Already available"
+      return 0
+   fi
+   apt_install locales
+   if [ -f /etc/locale.gen ]; then
+      sudo sed -i -E 's/^#[[:space:]]*(en_US\.UTF-8 UTF-8)/\1/' /etc/locale.gen
+   fi
+   if ! grep -q '^en_US.UTF-8 UTF-8' /etc/locale.gen 2>/dev/null; then
+      echo 'en_US.UTF-8 UTF-8' | sudo tee -a /etc/locale.gen >/dev/null
+   fi
+   sudo locale-gen >/dev/null
+   echo "   ✅ Generated"
+}
+
+# ── Time sync ──────────────────────────────────────────────
+ntp_daemon() {
+   local svc
+   for svc in chrony chronyd ntpsec ntp openntpd; do
+      if systemctl is-active --quiet "$svc" 2>/dev/null; then
+         echo "$svc"
+         return 0
+      fi
+   done
+   return 1
+}
+
+# Containers (LXC VPS, Docker) take their clock from the host;
+# systemd-timesyncd does not even start there.
+in_container() { systemd-detect-virt --container --quiet 2>/dev/null; }
+
+setup_timesync() {
+   local daemon
+   echo "🕰️  Time sync"
+   if in_container; then
+      echo "   ⏭️  Container ($(systemd-detect-virt --container)) — the host keeps the clock"
+      return 0
+   fi
+   if daemon=$(ntp_daemon); then
+      echo "   ✅ $daemon is running"
+      return 0
+   fi
+   if ! systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+      apt_install systemd-timesyncd
+   fi
+   sudo timedatectl set-ntp true
+   echo "   ✅ NTP enabled (systemd-timesyncd)"
+}
+
+# ── Journald ───────────────────────────────────────────────
+setup_journald() {
+   local max=${JOURNAL_MAX_USE:-500M}
+   echo "📜 Journald size limit"
+   if [[ ! "$max" =~ ^[0-9]+[KMG]$ ]]; then
+      err "Invalid JOURNAL_MAX_USE: $max (e.g. 500M, 1G)"
+      return 1
+   fi
+   sudo install -d -m 755 /etc/systemd/journald.conf.d
+   printf '# Managed by dotfiles-server\n[Journal]\nSystemMaxUse=%s\n' "$max" |
+      sudo tee "$JOURNALD_FILE" >/dev/null
+   sudo systemctl restart systemd-journald
+   echo "   ✅ SystemMaxUse=$max"
+}
+
+apply() {
+   echo "⚙️  System configuration..."
+   echo ""
+   setup_timezone
+   echo ""
+   setup_hostname
+   echo ""
+   setup_swap
+   echo ""
+   setup_locale
+   echo ""
+   setup_timesync
+   echo ""
+   setup_journald
+}
+
+verify() {
+   local daemon synced
+   section "🔍 System"
+   echo "   🕐 Timezone:  $(timedatectl show --property=Timezone --value 2>/dev/null || echo unknown)"
+   echo "   🏷️  Hostname:  $(hostname)"
+   echo ""
+
+   if getent hosts "$(hostname)" >/dev/null; then
+      pass "hostname $(hostname) resolves"
+   else
+      fail "hostname $(hostname) does not resolve (check /etc/hosts)"
+   fi
+
+   if [ -n "$(swapon --show --noheadings 2>/dev/null)" ]; then
+      pass "swap: $(swapon --show=NAME,SIZE --noheadings | awk '{print $1 " " $2}' | paste -sd, -), swappiness $(sysctl -n vm.swappiness)"
+   else
+      info "no swap configured"
+   fi
+
+   if has_locale; then
+      pass "locale $LOCALE is available"
+   else
+      fail "locale $LOCALE is missing"
+   fi
+
+   if in_container; then
+      pass "time sync: managed by the host ($(systemd-detect-virt --container) container)"
+   elif daemon=$(ntp_daemon); then
+      pass "time sync: $daemon"
+   elif [ "$(timedatectl show --property=NTP --value 2>/dev/null)" = yes ]; then
+      synced=$(timedatectl show --property=NTPSynchronized --value 2>/dev/null || true)
+      pass "time sync: systemd-timesyncd (synchronized: ${synced:-unknown})"
+   else
+      fail "no NTP time sync is active"
+   fi
+
+   if [ -f "$JOURNALD_FILE" ]; then
+      pass "journald limit: $(awk -F= '/^SystemMaxUse=/{print $2}' "$JOURNALD_FILE") ($(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]?B?' | head -1) used)"
+   else
+      fail "journald size limit is not configured"
+   fi
+
+   check_summary
+}
+
+run_main "$@"

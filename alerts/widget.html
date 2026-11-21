@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:var(--tg-theme-bg-color,#fff);--fg:var(--tg-theme-text-color,#111);--hint:var(--tg-theme-hint-color,#8a8a8e);--card:var(--tg-theme-secondary-bg-color,#f2f2f6);--err:var(--tg-theme-destructive-text-color,#e5484d);--grid:rgba(120,120,128,.22);--cpu:#2f7cf6;--ram:#9b5cf6;--net:#12a37f}
+:root[data-scheme=dark]{--grid:rgba(170,180,200,.16);--cpu:#5ea2ff;--ram:#b38cff;--net:#3bd3a0}
+@media (prefers-color-scheme:dark){:root:not([data-scheme=light]){--grid:rgba(170,180,200,.16);--cpu:#5ea2ff;--ram:#b38cff;--net:#3bd3a0}}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{display:flex;flex-direction:column;gap:10px;padding:12px;overflow:hidden;background:var(--bg);color:var(--fg);font:13px/1.25 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased;-webkit-user-select:none;user-select:none}
+header{display:flex;align-items:center;gap:10px}
+.ttl{flex:1;min-width:0}
+h1{font-size:15px;font-weight:600}
+h1,#sub,.t b,.t small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sub{margin-top:2px;font-size:12px;color:var(--hint)}
+#sub.err{color:var(--err)}
+.seg{display:flex;padding:2px;border-radius:9px;background:var(--card)}
+.seg button{border:0;padding:5px 10px;border-radius:7px;background:none;color:var(--hint);font:inherit;font-size:12px;font-weight:600;cursor:pointer;transition:background .15s,color .15s}
+.seg button.on{background:var(--bg);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,.15)}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.t{padding:8px 10px;border-radius:10px;background:var(--card)}
+.t p{display:flex;align-items:center;gap:6px;font-size:11px;font-weight:600;color:var(--hint)}
+.t i{width:8px;height:8px;border-radius:2px}
+.t b{display:block;margin-top:3px;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}
+.t small{display:block;font-size:11px;color:var(--hint)}
+#chart{position:relative;flex:1;min-height:80px;transition:opacity .2s}
+svg{position:absolute;left:0;top:0;width:100%;height:100%;overflow:visible}
+.gl{stroke:var(--grid);stroke-dasharray:2 4}
+.ax{fill:var(--hint);font-size:10px}
+.ln{fill:none;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+.nw .tiles{gap:6px}.nw .t{padding:7px 8px}.nw .t b{font-size:15px}.nw .t small{font-size:10px}.nw .l{display:none}.nw .seg button{padding:5px 8px}
+#msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--hint);font-size:12px}
+</style>
+</head>
+<body>
+<header><div class="ttl"><h1 id="host">Server</h1><div id="sub">&nbsp;</div></div><div class="seg"><button data-r="1h">1h</button><button data-r="24h" class="on">24h</button><button data-r="7d">7d</button></div></header>
+<div class="tiles">
+<div class="t"><p><i style="background:var(--cpu)"></i>CPU</p><b id="c0">—</b><small><span class="l">avg · </span><span id="c1"></span></small></div>
+<div class="t"><p><i style="background:var(--ram)"></i>Memory</p><b id="m0">—</b><small><span class="l">avg · </span><span id="m1"></span></small></div>
+<div class="t"><p><i style="background:var(--net)"></i>Network</p><b id="n0">—</b><small><span class="l">avg · </span><span id="n1"></span></small></div>
+</div>
+<div id="chart"><svg id="svg"></svg><div id="msg"></div></div>
+<script>
+(()=>{
+const W=window.TelegramWidget,A='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_',$=i=>document.getElementById(i),
+T={'1h':'Last hour','24h':'Last 24 hours','7d':'Last 7 days'},
+E={RATE_LIMITED:'Too many requests, try again shortly',TIMEOUT:'The server did not answer',BUSY:'Busy, try again',NOT_ALLOWED:'Not allowed'},
+cache={};let cur=null,busy=0;
+const parse=s=>{try{const d=JSON.parse(s);return d&&d.v===1?d:null}catch(e){return null}},
+dec=s=>[...(s||'')].map(c=>{const i=A.indexOf(c);return i<0?null:i/63}),
+pc=v=>v==null||v<0?'—':(v<10?v.toFixed(1):Math.round(v))+'%',
+rt=b=>{if(b==null||b<0)return'—';const u=['B/s','KB/s','MB/s','GB/s'];let i=0;while(b>=1024&&i<3){b/=1024;i++}return(i&&b<10?b.toFixed(1):Math.round(b))+' '+u[i]},
+sh=b=>{const u=['','K','M','G'];let i=0;while(b>=1024&&i<3){b/=1024;i++}return(i&&b<10?b.toFixed(1):Math.round(b))+u[i]},
+sub=(t,e)=>{const s=$('sub');s.textContent=t;s.className=e?'err':''},
+mark=r=>document.querySelectorAll('.seg button').forEach(b=>b.classList.toggle('on',b.dataset.r===r)),
+theme=()=>{document.documentElement.dataset.scheme=W&&W.colorScheme||''};
+function show(d){
+cur=d;cache[d.r]={d,t:Date.now()};
+$('host').textContent=d.h||'Server';sub(T[d.r]||d.r);mark(d.r);
+const a=d.a||[];
+$('c0').textContent=pc(a[0]);$('c1').textContent='max '+pc(a[1]);
+$('m0').textContent=pc(a[2]);$('m1').textContent='max '+pc(a[3]);
+$('n0').textContent=rt(a[4]);$('n1').textContent='peak '+rt(a[5]);
+draw()}
+function draw(){
+const box=$('chart'),w=box.clientWidth,h=box.clientHeight,d=cur;if(!d||w<40||h<60)return;
+// CPU/RAM in percent on top; network in its own band below (different unit).
+const R=w-32,B=h-16,nb=Math.max(22,Math.round(B*.24)),N0=B-nb,M=N0-16,c=dec(d.c),m=dec(d.m),nt=dec(d.n),n=c.length||1,
+X=i=>((i+.5)/n*R).toFixed(1),Y=v=>(M-v*(M-4)).toFixed(1),Z=v=>(B-v*nb).toFixed(1),
+seg=(v,F)=>{const o=[];let s=null;v.forEach((y,i)=>{if(y==null){s=null;return}s||o.push(s=[]);s.push([X(i),F(y)])});return o},
+line=(v,F)=>seg(v,F).map(s=>'M'+s.map(p=>p.join(' ')).join('L')+(s.length<2?'h.1':'')).join(''),
+area=(v,F,b)=>seg(v,F).map(s=>`M${s[0][0]} ${b}L${s.map(p=>p.join(' ')).join('L')}L${s[s.length-1][0]} ${b}Z`).join(''),
+lab=(y,t,st)=>`<text class="ax" x="${w}" y="${+y+3.5}" text-anchor="end"${st?` style="${st}"`:''}>${t}</text>`,
+gl=y=>`<line class="gl" x1="0" x2="${R}" y1="${y}" y2="${y}"/>`;
+let g='<defs><linearGradient id="gc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:var(--cpu);stop-opacity:.26"/><stop offset="1" style="stop-color:var(--cpu);stop-opacity:0"/></linearGradient></defs>';
+for(const v of[0,.5,1])g+=gl(Y(v))+(v?lab(Y(v),v*100+'%'):'');
+g+=gl(B)+gl(N0)+lab(N0,d.q>0?sh(d.q):'');
+const sp=n*d.s,st=d.e-sp,f=new Intl.DateTimeFormat(undefined,d.r==='7d'?{weekday:'short'}:{hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+for(const q of R<240?[0,.5,1]:[0,.25,.5,.75,1])g+=`<text class="ax" x="${(q*R).toFixed(1)}" y="${h-2}" text-anchor="${q?q<1?'middle':'end':'start'}">${f.format(new Date((st+q*sp)*1e3))}</text>`;
+g+=`<path style="fill:var(--net);fill-opacity:.16" d="${area(nt,Z,B)}"/><path class="ln" style="stroke:var(--net);stroke-width:1.4" d="${line(nt,Z)}"/>`;
+g+=`<path class="ln" style="stroke:var(--ram)" d="${line(m,Y)}"/><path fill="url(#gc)" d="${area(c,Y,M)}"/><path class="ln" style="stroke:var(--cpu)" d="${line(c,Y)}"/>`;
+const svg=$('svg');svg.setAttribute('viewBox',`0 0 ${w} ${h}`);svg.innerHTML=g;
+$('msg').textContent=c.concat(m,nt).some(v=>v!=null)?'':'No data yet'}
+async function pick(r){
+if(busy||(cur&&cur.r===r))return;
+const c=cache[r];if(c&&Date.now()-c.t<6e4)return show(c.d);
+if(!(W&&W.request))return sub('Switching is not available here',1);
+busy=1;mark(r);$('chart').style.opacity=.4;
+try{const x=await W.request('r:'+r),d=parse(x&&x.result);if(!d)throw{code:'INVALID_ANSWER'};show(d)}
+catch(e){mark(cur&&cur.r);sub(E[e&&e.code]||'Could not load data',1)}
+finally{busy=0;$('chart').style.opacity=''}}
+theme();
+document.querySelectorAll('.seg button').forEach(b=>b.onclick=()=>pick(b.dataset.r));
+const d0=W&&parse(W.chatData);d0?show(d0):($('msg').textContent='No data');
+new ResizeObserver(()=>{document.body.classList.toggle('nw',document.body.clientWidth<360);draw()}).observe(document.body);
+if(W&&W.onEvent){W.onEvent('themeChanged',()=>{theme();draw()});W.onEvent('chatDataChanged',()=>{const d=parse(W.chatData);d&&show(d)})}
+W&&W.ready&&W.ready();
+})();
+</script>
+</body>
+</html>

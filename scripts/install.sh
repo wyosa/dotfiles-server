@@ -2,55 +2,93 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_DIR="$(dirname "$SCRIPT_DIR")"
 
 . "$SCRIPT_DIR/lib/common.sh"
 
-DOTFILES=(.bashrc .bash_aliases .gitconfig .tmux.conf)
+# ── Steps ──────────────────────────────────────────────────
+STEPS=(dotfiles packages system docker ssh firewall fail2ban upgrades alerts tailscale backup)
+FULL_STEPS=(dotfiles packages system docker ssh firewall fail2ban upgrades)
+SECURITY_STEPS=(ssh firewall fail2ban upgrades)
 
-# ── OS Detection ───────────────────────────────────────────
-detect_os_supported() {
-   detect_os
-
-   case "$OS_ID" in
-      ubuntu|debian) ;;
-      *)
-         err "Unsupported OS: $OS_ID (only Ubuntu/Debian supported)"
-         exit 1
-         ;;
+step_script() {
+   case "$1" in
+      dotfiles)  echo dotfiles.sh ;;
+      packages)  echo packages.sh ;;
+      system)    echo system.sh ;;
+      docker)    echo services/docker.sh ;;
+      ssh)       echo services/sshd.sh ;;
+      firewall)  echo services/firewall.sh ;;
+      fail2ban)  echo services/fail2ban.sh ;;
+      upgrades)  echo services/unattended-upgrades.sh ;;
+      alerts)    echo services/alerts.sh ;;
+      tailscale) echo services/tailscale.sh ;;
+      backup)    echo services/backup.sh ;;
+      *) return 1 ;;
    esac
 }
 
-# ── Dotfiles ───────────────────────────────────────────────
-link_dotfiles() {
-   echo ""
-   echo -e "${BOLD}📁 Linking dotfiles...${NC}"
-   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+usage() {
+   cat <<EOF
+Usage: $(basename "$0") [options]
 
-   for dotfile in "${DOTFILES[@]}"; do
-      src="$REPO_DIR/$dotfile"
-      dst="$HOME/$dotfile"
+Without options an interactive menu is shown.
 
-      if [ ! -f "$src" ]; then
-         warn "$dotfile not found in repo, skipping"
-         continue
-      fi
+  --all             full install: ${FULL_STEPS[*]}
+  --only STEPS      comma-separated steps (or "security"), e.g. --only docker,firewall
+  --check           verify only, change nothing (all steps, or those from --only)
+  -y, --yes         non-interactive: values from env/server.env, defaults otherwise
+  --config FILE     settings file (default: server.env in the repo root)
+  --list            list steps
+  -h, --help        this help
 
-      if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
-         ok "$dotfile already linked"
-      elif [ -f "$dst" ] || [ -L "$dst" ]; then
-         backup="${dst}.backup.$(date +%Y%m%d%H%M%S)"
-         mv "$dst" "$backup"
-         ln -sf "$src" "$dst"
-         ok "$dotfile linked (old → $backup)"
+Steps: ${STEPS[*]}
+EOF
+}
+
+# Runs steps in order and keeps going after a failure; prints a summary.
+# Usage: run_steps [--check] step...
+run_steps() {
+   local args=() results=() step script failed=0
+   if [ "${1:-}" = --check ]; then
+      args+=(--check)
+      shift
+   fi
+   [ "$NONINTERACTIVE" = 1 ] && args+=(--yes)
+
+   for step in "$@"; do
+      script="$SCRIPT_DIR/$(step_script "$step")"
+      echo ""
+      echo -e "${BOLD}▶ $step${NC}"
+      if bash "$script" "${args[@]}"; then
+         results+=("✅ $step")
       else
-         ln -sf "$src" "$dst"
-         ok "$dotfile linked"
+         results+=("❌ $step")
+         failed=1
       fi
    done
 
-   echo ""
-   info "Run 'source ~/.bashrc' or re-login to apply"
+   if [ $# -gt 1 ]; then
+      section "📋 Summary"
+      printf '   %s\n' "${results[@]}"
+   fi
+   return "$failed"
+}
+
+expand_steps() {
+   local item
+   for item in ${1//,/ }; do
+      case "$item" in
+         all) printf '%s\n' "${FULL_STEPS[@]}" ;;
+         security) printf '%s\n' "${SECURITY_STEPS[@]}" ;;
+         *)
+            if ! step_script "$item" >/dev/null; then
+               err "Unknown step: $item (see --list)" >&2
+               return 1
+            fi
+            echo "$item"
+            ;;
+      esac
+   done
 }
 
 # ── Menu ───────────────────────────────────────────────────
@@ -59,81 +97,119 @@ show_menu() {
    echo -e "${BOLD}🖥  dotfiles-server — setup for Ubuntu/Debian${NC}"
    echo -e "   OS: ${GREEN}$OS_ID $OS_VERSION ($OS_CODENAME)${NC}"
    echo ""
-   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-   echo "  1) 📁 Link dotfiles only"
+   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+   echo "  1) 📁 Dotfiles"
    echo "  2) 📦 Base packages"
-   echo "  3) ⚙️  System config (timezone, swap, hostname)"
+   echo "  3) ⚙️  System (timezone, hostname, swap, locale, NTP, journald)"
    echo "  4) 🐳 Docker"
    echo "  5) 🔑 SSH server"
    echo "  6) 🧱 Firewall (UFW)"
    echo "  7) 🚫 Fail2ban"
    echo "  8) 🔄 Unattended upgrades"
    echo "  9) 🛡️  Security bundle (5 + 6 + 7 + 8)"
-   echo "  a) 🚀 Full install (1 + 2 + 3 + 4 + 9)"
+   echo "  a) 🚀 Full install (1–8)"
+   echo "  ─────────────────────────"
+   echo "  n) 🔔 Telegram alerts"
+   echo "  t) 🕸️  Tailscale VPN"
+   echo "  b) 💾 Backups (restic)"
+   echo "  c) 🔍 Check everything (no changes)"
    echo "  q) Quit"
-   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
    echo ""
 }
 
-run_script() {
-   local script="$SCRIPT_DIR/$1"
-   if [ -f "$script" ]; then
-      echo ""
-      bash "$script"
-   else
-      err "Script not found: $script"
-      return 1
-   fi
+menu() {
+   local choice
+   while true; do
+      show_menu
+      read -rp "Select: " choice || exit 0
+      case "$choice" in
+         1) run_steps dotfiles || true ;;
+         2) run_steps packages || true ;;
+         3) run_steps system || true ;;
+         4) run_steps docker || true ;;
+         5) run_steps ssh || true ;;
+         6) run_steps firewall || true ;;
+         7) run_steps fail2ban || true ;;
+         8) run_steps upgrades || true ;;
+         9) run_steps "${SECURITY_STEPS[@]}" || true ;;
+         a|A) run_steps "${FULL_STEPS[@]}" || true ;;
+         n|N) run_steps alerts || true ;;
+         t|T) run_steps tailscale || true ;;
+         b|B) run_steps backup || true ;;
+         c|C) run_steps --check "${STEPS[@]}" || true ;;
+         q|Q) echo "👋 Bye!"; exit 0 ;;
+         *) warn "Invalid option" ;;
+      esac
+   done
 }
 
 # ── Main ───────────────────────────────────────────────────
-detect_os_supported
+mode=menu
+only=""
+while [ $# -gt 0 ]; do
+   case "$1" in
+      --all)
+         [ "$mode" = check ] || mode=install
+         only=all
+         ;;
+      --only)
+         [ -n "${2:-}" ] || { err "--only needs a list of steps"; exit 2; }
+         [ "$mode" = check ] || mode=install
+         only=$2
+         shift
+         ;;
+      --check) mode=check ;;
+      -y|--yes) NONINTERACTIVE=1 ;;
+      --config)
+         [ -n "${2:-}" ] || { err "--config needs a file"; exit 2; }
+         DFS_CONFIG=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+         export DFS_CONFIG
+         shift
+         ;;
+      --list) printf '%s\n' "${STEPS[@]}"; exit 0 ;;
+      -h|--help) usage; exit 0 ;;
+      *) err "Unknown option: $1"; usage; exit 2 ;;
+   esac
+   shift
+done
 
-if [ "${1:-}" = "--all" ]; then
-   link_dotfiles
-   run_script "packages.sh"
-   run_script "system.sh"
-   run_script "services/docker.sh"
-   run_script "services/sshd.sh"
-   run_script "services/firewall.sh"
-   run_script "services/fail2ban.sh"
-   run_script "services/unattended-upgrades.sh"
-   echo ""
-   ok "Full install complete!"
-   exit 0
+require_supported_os
+load_config
+
+if [ "$(id -u)" -ne 0 ]; then
+   command -v sudo >/dev/null || { err "sudo is not installed — run as root or install sudo"; exit 1; }
+   sudo -v
 fi
 
-while true; do
-   show_menu
-   read -rp "Select [1-9/a/q]: " choice
-   case "$choice" in
-      1) link_dotfiles ;;
-      2) run_script "packages.sh" ;;
-      3) run_script "system.sh" ;;
-      4) run_script "services/docker.sh" ;;
-      5) run_script "services/sshd.sh" ;;
-      6) run_script "services/firewall.sh" ;;
-      7) run_script "services/fail2ban.sh" ;;
-      8) run_script "services/unattended-upgrades.sh" ;;
-      9)
-         run_script "services/sshd.sh"
-         run_script "services/firewall.sh"
-         run_script "services/fail2ban.sh"
-         run_script "services/unattended-upgrades.sh"
-         ;;
-      a|A)
-         link_dotfiles
-         run_script "packages.sh"
-         run_script "system.sh"
-         run_script "services/docker.sh"
-         run_script "services/sshd.sh"
-         run_script "services/firewall.sh"
-         run_script "services/fail2ban.sh"
-         run_script "services/unattended-upgrades.sh"
-         echo ""
-         ok "Full install complete!"
-         ;;
-      q|Q) echo "👋 Bye!"; exit 0 ;;
-      *) warn "Invalid option" ;;
-   esac
-done
+# One apt-get update per run, shared by all step scripts.
+DFS_RUN_DIR=$(mktemp -d)
+trap 'rm -rf "$DFS_RUN_DIR"' EXIT
+export DFS_APT_STAMP="$DFS_RUN_DIR/apt-updated"
+export NONINTERACTIVE
+
+case "$mode" in
+   menu)
+      if [ ! -t 0 ]; then
+         err "No terminal for the menu — use --all, --only or --check (see --help)"
+         exit 2
+      fi
+      menu
+      ;;
+   install)
+      expand_steps "$only" >/dev/null || exit 2
+      mapfile -t selected < <(expand_steps "$only")
+      [ ${#selected[@]} -gt 0 ] || exit 2
+      run_steps "${selected[@]}"
+      ;;
+   check)
+      if [ -n "$only" ]; then
+         expand_steps "$only" >/dev/null || exit 2
+         mapfile -t selected < <(expand_steps "$only")
+         [ ${#selected[@]} -gt 0 ] || exit 2
+      else
+         selected=("${STEPS[@]}")
+      fi
+      run_steps --check "${selected[@]}"
+      ;;
+esac

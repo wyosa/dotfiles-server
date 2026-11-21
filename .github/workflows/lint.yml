@@ -11,7 +11,51 @@ jobs:
       - name: Syntax check
         run: |
           find scripts -name '*.sh' -print0 | xargs -0 -n1 bash -n
+          bash -n scripts/bin/server-backup
 
       - name: Shellcheck
         run: |
           find scripts -name '*.sh' -print0 | xargs -0 shellcheck -S warning
+          shellcheck -S warning scripts/bin/server-backup
+          shellcheck -s bash -S warning .bashrc .bash_aliases
+
+  # server-alerts must build with the oldest distro Go (Ubuntu 22.04: 1.18).
+  go:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ['1.18', 'stable']
+    defaults:
+      run:
+        working-directory: alerts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test ./...
+      - run: CGO_ENABLED=0 go build -trimpath -o /dev/null .
+
+  # Fresh containers, as root without sudo — catches missing packages and
+  # git/dotfile incompatibilities per release.
+  smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['debian:12', 'debian:13', 'ubuntu:22.04', 'ubuntu:24.04']
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq git
+      - run: bash scripts/install.sh --only dotfiles,packages --yes
+      - run: bash scripts/install.sh --check --only dotfiles,packages
+      - name: git works with the linked .gitconfig
+        run: |
+          cd "$(mktemp -d)"
+          git init -q && git -c user.name=ci -c user.email=ci@example.com commit -q --allow-empty -m init
+          git checkout -q -b smoke
+      - name: .bashrc loads cleanly
+        run: bash -ic 'type apti >/dev/null && echo "LANG=$LANG"'

@@ -1,0 +1,251 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultConfigPath = "/etc/server-alerts/config.env"
+	defaultAPIURL     = "https://api.telegram.org"
+	defaultMetricsDir = "/var/lib/server-alerts/metrics"
+	minCheckInterval  = 5 * time.Second
+)
+
+// Config holds the bot settings from config.env and the environment.
+type Config struct {
+	Path           string
+	Token          string
+	ChatID         int64
+	HasChatID      bool
+	APIURL         string
+	ServerName     string
+	SSHLogin       bool
+	DiskPercent    int // 0 disables the disk check
+	FailedUnits    bool
+	RebootRequired bool
+	Docker         bool
+	Commands       bool // answer bot commands (getUpdates polling)
+	Interval       time.Duration
+
+	ActionsAllowed  bool    // reboot, restarts, updates, backup, unban
+	Admins          []int64 // extra user ids allowed to run actions
+	MetricsDir      string
+	MetricsInterval time.Duration
+}
+
+func configPath(flagValue string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	if p := os.Getenv("SERVER_ALERTS_CONFIG"); p != "" {
+		return p
+	}
+	return defaultConfigPath
+}
+
+func loadConfig(path string) (*Config, error) {
+	return loadConfigFrom(path, os.LookupEnv)
+}
+
+func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config, error) {
+	values := map[string]string{}
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if values, err = parseEnvFile(string(data)); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+	case errors.Is(err, os.ErrNotExist):
+		// Fine: everything may come from the environment.
+	default:
+		return nil, err
+	}
+
+	get := func(key string) string {
+		if v, ok := lookupEnv(key); ok && v != "" {
+			return v
+		}
+		return values[key]
+	}
+
+	cfg := &Config{
+		Path:       path,
+		Token:      strings.TrimSpace(get("TG_BOT_TOKEN")),
+		APIURL:     strings.TrimRight(strings.TrimSpace(get("TG_API_URL")), "/"),
+		ServerName: strings.TrimSpace(get("SERVER_NAME")),
+	}
+	if cfg.APIURL == "" {
+		cfg.APIURL = defaultAPIURL
+	}
+	if cfg.MetricsDir = strings.TrimSpace(get("METRICS_DIR")); cfg.MetricsDir == "" {
+		cfg.MetricsDir = defaultMetricsDir
+	}
+	if cfg.ServerName == "" {
+		if cfg.ServerName, err = os.Hostname(); err != nil || cfg.ServerName == "" {
+			cfg.ServerName = "server"
+		}
+	}
+	if v := strings.TrimSpace(get("TG_CHAT_ID")); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("TG_CHAT_ID: %q is not a number", v)
+		}
+		cfg.ChatID, cfg.HasChatID = id, true
+	}
+
+	p := valueParser{get: get}
+	cfg.SSHLogin = p.bool("ALERT_SSH_LOGIN", true)
+	cfg.DiskPercent = p.percent("ALERT_DISK_PERCENT", 90)
+	cfg.FailedUnits = p.bool("ALERT_FAILED_UNITS", true)
+	cfg.RebootRequired = p.bool("ALERT_REBOOT_REQUIRED", true)
+	cfg.Docker = p.bool("ALERT_DOCKER", true)
+	cfg.Commands = p.bool("TG_COMMANDS", true)
+	cfg.Interval = p.duration("CHECK_INTERVAL", time.Minute, minCheckInterval)
+	cfg.ActionsAllowed = p.bool("ALLOW_ACTIONS", true)
+	cfg.Admins = p.ids("TG_ADMINS")
+	cfg.MetricsInterval = p.duration("METRICS_INTERVAL", time.Minute, time.Second)
+	if p.err != nil {
+		return nil, p.err
+	}
+	return cfg, nil
+}
+
+func (c *Config) requireToken() error {
+	if c.Token == "" {
+		return fmt.Errorf("TG_BOT_TOKEN is not set (config: %s)", c.Path)
+	}
+	return nil
+}
+
+// isAdmin: the owner of the private chat, or a user listed in TG_ADMINS.
+func (c *Config) isAdmin(userID int64, chatType string) bool {
+	if chatType == "private" && userID == c.ChatID {
+		return true
+	}
+	for _, id := range c.Admins {
+		if id == userID {
+			return true
+		}
+	}
+	return false
+}
+
+// canQuery: who may load stats through the widget (it lives in the private chat).
+func (c *Config) canQuery(userID int64) bool {
+	return c.isAdmin(userID, "private")
+}
+
+func (c *Config) requireChat() error {
+	if err := c.requireToken(); err != nil {
+		return err
+	}
+	if !c.HasChatID {
+		return fmt.Errorf("TG_CHAT_ID is not set (config: %s)", c.Path)
+	}
+	return nil
+}
+
+// parseEnvFile parses KEY=VALUE lines with # comments and optional quotes.
+func parseEnvFile(data string) (map[string]string, error) {
+	values := map[string]string{}
+	for i, line := range strings.Split(data, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		key, value, ok := strings.Cut(line, "=")
+		key = strings.TrimSpace(key)
+		if !ok || key == "" {
+			return nil, fmt.Errorf("line %d: expected KEY=VALUE", i+1)
+		}
+		values[key] = unquote(strings.TrimSpace(value))
+	}
+	return values, nil
+}
+
+func unquote(v string) string {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+// valueParser parses optional typed values and keeps the first error.
+type valueParser struct {
+	get func(string) string
+	err error
+}
+
+func (p *valueParser) setErr(key, value, want string) {
+	if p.err == nil {
+		p.err = fmt.Errorf("%s: %q is not %s", key, value, want)
+	}
+}
+
+func (p *valueParser) bool(key string, def bool) bool {
+	v := strings.ToLower(strings.TrimSpace(p.get(key)))
+	switch v {
+	case "":
+		return def
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	p.setErr(key, v, "a boolean (1/0)")
+	return def
+}
+
+func (p *valueParser) percent(key string, def int) int {
+	v := strings.TrimSpace(p.get(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(v, "%"))
+	if err != nil || n < 0 || n > 100 {
+		p.setErr(key, v, "a percentage 0-100")
+		return def
+	}
+	return n
+}
+
+func (p *valueParser) ids(key string) []int64 {
+	var ids []int64
+	for _, f := range strings.FieldsFunc(p.get(key), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+		id, err := strconv.ParseInt(f, 10, 64)
+		if err != nil {
+			p.setErr(key, f, "a numeric Telegram user id")
+			return nil
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (p *valueParser) duration(key string, def, minimum time.Duration) time.Duration {
+	v := strings.TrimSpace(p.get(key))
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		// A bare number means seconds.
+		n, nerr := strconv.Atoi(v)
+		if nerr != nil {
+			p.setErr(key, v, "a duration like 60s or 5m")
+			return def
+		}
+		d = time.Duration(n) * time.Second
+	}
+	if d < minimum {
+		p.setErr(key, v, "at least "+minimum.String())
+		return def
+	}
+	return d
+}

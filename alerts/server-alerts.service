@@ -1,0 +1,21 @@
+[Unit]
+Description=Server alerts Telegram bot
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/server-alerts run
+Restart=always
+RestartSec=10
+StateDirectory=server-alerts
+# restic (/backup) needs a writable cache; /root is read-only here
+CacheDirectory=server-alerts
+Environment=XDG_CACHE_HOME=/var/cache/server-alerts
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

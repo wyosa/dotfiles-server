@@ -1,0 +1,274 @@
+#!/bin/bash
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$SCRIPT_DIR/../lib/common.sh"
+
+# Telegram alerts bot (Go source: alerts/). Configure it separately:
+#   bash scripts/services/alerts.sh          (asks for bot token and chat id)
+#   TG_BOT_TOKEN=... TG_CHAT_ID=... bash scripts/services/alerts.sh --yes
+
+SRC_DIR="$DFS_ROOT/alerts"
+BIN=/usr/local/bin/server-alerts
+CONF_DIR=/etc/server-alerts
+CONF="$CONF_DIR/config.env"
+UNIT=/etc/systemd/system/server-alerts.service
+F2B_ACTION=/etc/fail2ban/action.d/server-alerts.conf
+F2B_JAIL=/etc/fail2ban/jail.d/99-server-alerts.local
+APT_DROPIN=/etc/systemd/system/apt-daily-upgrade.service.d/server-alerts.conf
+
+# Value from the existing config (defaults when reconfiguring).
+current() {
+   sudo test -f "$CONF" || return 0
+   sudo sed -n "s/^$1=//p" "$CONF" | tail -n 1 | sed -E "s/^['\"](.*)['\"]$/\1/"
+}
+
+# Token-only bot calls; never read the root-only config.
+bot() { TG_BOT_TOKEN="$token" "$BIN" "$@" -config /dev/null; }
+
+build_binary() {
+   local out version
+   # ps for /top, journalctl for /logs — minimal images may lack procps.
+   apt_install procps
+   if ! command -v go >/dev/null; then
+      info "Go is not installed — installing golang-go to build the bot"
+      apt_install golang-go
+   fi
+   version=$(go env GOVERSION 2>/dev/null || go version | awk '{print $3}')
+   echo "   🔨 Building server-alerts with $version..."
+   out=$(mktemp -d)
+   (cd "$SRC_DIR" && CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
+      go build -trimpath -ldflags='-s -w' -o "$out/server-alerts" .)
+   sudo install -m 755 "$out/server-alerts" "$BIN"
+   rm -rf "$out"
+}
+
+ask_token() {
+   local saved
+   saved=$(current TG_BOT_TOKEN)
+   token=${TG_BOT_TOKEN:-}
+   if [ -z "$token" ] && [ -n "$saved" ]; then
+      ask_yn KEEP_TOKEN "   Keep the current bot token (…${saved: -6})?" y
+      [ "$KEEP_TOKEN" = 1 ] && token=$saved
+   fi
+   for _ in 1 2 3; do
+      if [ -z "$token" ]; then
+         if [ "$NONINTERACTIVE" = 1 ]; then
+            err "TG_BOT_TOKEN is required in non-interactive mode"
+            return 1
+         fi
+         echo "   Create a bot: Telegram → @BotFather → /newbot, then paste its token."
+         read -rsp "   Bot token (hidden): " token || token=""
+         echo ""
+      fi
+      if bot_name=$(bot whoami 2>&1); then
+         echo "   🤖 Bot: $bot_name"
+         return 0
+      fi
+      err "Token rejected: $bot_name"
+      [ "$NONINTERACTIVE" = 1 ] && return 1
+      token=""
+   done
+   return 1
+}
+
+ask_chat() {
+   local saved chats default=""
+   saved=$(current TG_CHAT_ID)
+   chat=${TG_CHAT_ID:-}
+   if [ -z "$chat" ] && [ -n "$saved" ]; then
+      ask_yn KEEP_CHAT "   Keep the current chat ($saved)?" y
+      [ "$KEEP_CHAT" = 1 ] && chat=$saved
+   fi
+   if [ -z "$chat" ]; then
+      if [ "$NONINTERACTIVE" = 1 ]; then
+         err "TG_CHAT_ID is required in non-interactive mode"
+         return 1
+      fi
+      echo "   Send any message to $bot_name (or add it to a group and write there), then press Enter."
+      read -r || true
+      # A running daemon polls the same bot (getUpdates → 409), stop it first.
+      sudo systemctl stop server-alerts 2>/dev/null || true
+      if chats=$(bot chats 2>&1) && [ -n "$chats" ]; then
+         echo "   Chats that wrote to the bot:"
+         printf '%s\n' "$chats" | awk -F'\t' '{printf "      %s  (%s: %s)\n", $1, $2, $3}'
+         default=$(printf '%s\n' "$chats" | head -n 1 | cut -f1)
+      elif [ -n "$chats" ]; then
+         warn "$chats"
+      else
+         warn "No messages yet — enter the chat id manually (e.g. from @userinfobot)"
+      fi
+      read -rp "   Chat ID${default:+ [$default]}: " chat || chat=""
+      chat=${chat:-$default}
+   fi
+   if [[ ! "$chat" =~ ^-?[0-9]+$ ]]; then
+      err "Invalid chat id: '$chat' (a number, negative for groups)"
+      return 1
+   fi
+}
+
+write_config() {
+   local tmp
+   tmp=$(mktemp)
+   cat >"$tmp" <<EOF
+# Managed by dotfiles-server (scripts/services/alerts.sh)
+TG_BOT_TOKEN=$token
+TG_CHAT_ID=$chat
+ALERT_SSH_LOGIN=$ALERT_SSH_LOGIN
+ALERT_FAIL2BAN=$ALERT_FAIL2BAN
+ALERT_DISK_PERCENT=$ALERT_DISK_PERCENT
+ALERT_FAILED_UNITS=${ALERT_FAILED_UNITS:-1}
+ALERT_REBOOT_REQUIRED=${ALERT_REBOOT_REQUIRED:-1}
+ALERT_DOCKER=${ALERT_DOCKER:-1}
+CHECK_INTERVAL=${CHECK_INTERVAL:-60s}
+TG_COMMANDS=$TG_COMMANDS
+ALLOW_ACTIONS=$ALLOW_ACTIONS
+TG_ADMINS=$TG_ADMINS
+EOF
+   # Self-hosted Bot API server (https://github.com/tdlib/telegram-bot-api)
+   if [ -n "${TG_API_URL:-}" ]; then
+      echo "TG_API_URL=$TG_API_URL" >>"$tmp"
+   fi
+   sudo install -d -m 700 "$CONF_DIR"
+   sudo install -m 600 -o root -g root "$tmp" "$CONF"
+   rm -f "$tmp"
+}
+
+# fail2ban calls the bot on every ban (opt-in: noisy on public servers).
+setup_fail2ban_hook() {
+   if [ "$ALERT_FAIL2BAN" = 1 ] && command -v fail2ban-client >/dev/null; then
+      sudo tee "$F2B_ACTION" >/dev/null <<EOF
+# Managed by dotfiles-server (scripts/services/alerts.sh)
+[Definition]
+# restored bans after a fail2ban restart are not news
+norestored = 1
+# in the background: send may wait up to a minute when the network is down
+actionban = $BIN send "fail2ban [<name>]: banned <ip> after <failures> failures" >/dev/null 2>&1 &
+actionunban =
+EOF
+      sudo tee "$F2B_JAIL" >/dev/null <<'EOF'
+# Managed by dotfiles-server (scripts/services/alerts.sh)
+[sshd]
+action = %(action_)s
+         server-alerts
+EOF
+   elif sudo test -f "$F2B_JAIL"; then
+      sudo rm -f "$F2B_JAIL" "$F2B_ACTION"
+   else
+      return 0
+   fi
+   sudo fail2ban-client -t >/dev/null
+   # A reload does not add/remove actions of a running jail; bans survive
+   # the restart (fail2ban keeps them in its database).
+   sudo systemctl restart fail2ban
+}
+
+# Actions of the running sshd jail (waits for the jail after a restart).
+fail2ban_actions() {
+   local attempt
+   for ((attempt = 0; attempt < 30; attempt++)); do
+      sudo fail2ban-client get sshd actions 2>/dev/null && return 0
+      sleep 1
+   done
+   return 1
+}
+
+apply() {
+   local token chat bot_name
+   echo "🔔 Telegram alerts"
+   build_binary
+
+   ask_token
+   ask_chat
+   ask_yn ALERT_SSH_LOGIN "   Alert on every SSH login?" "$( [ "$(current ALERT_SSH_LOGIN)" = 0 ] && echo n || echo y)"
+   ask_yn ALERT_FAIL2BAN "   Alert on every fail2ban ban (noisy on public servers)?" "$( [ "$(current ALERT_FAIL2BAN)" = 1 ] && echo y || echo n)"
+   # Only one process may poll a bot: with one bot for several servers,
+   # answer commands on one of them only.
+   ask_yn TG_COMMANDS "   Answer bot commands (/status, /bans…) from this server? (one server per bot)" "$( [ "$(current TG_COMMANDS)" = 0 ] && echo n || echo y)"
+   if [ "$TG_COMMANDS" = 1 ]; then
+      ask_yn ALLOW_ACTIONS "   Allow actions from Telegram (reboot, restart services/containers, updates, backups)?" "$( [ "$(current ALLOW_ACTIONS)" = 0 ] && echo n || echo y)"
+      # In a private chat the chat owner is the admin; groups need explicit user ids.
+      if [ "$ALLOW_ACTIONS" = 1 ] && [ "${chat#-}" != "$chat" ]; then
+         ask TG_ADMINS "   Group chat: user ids allowed to run actions (comma-separated)" "$(current TG_ADMINS)"
+      fi
+   else
+      ALLOW_ACTIONS=0
+   fi
+   TG_ADMINS=${TG_ADMINS-$(current TG_ADMINS)}
+   if [ -n "$TG_ADMINS" ] && [[ ! "$TG_ADMINS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+      err "Invalid TG_ADMINS: $TG_ADMINS (comma-separated numeric user ids)"
+      return 1
+   fi
+   ask ALERT_DISK_PERCENT "   Disk usage alert threshold, % (0 = off)" "$(current ALERT_DISK_PERCENT | grep . || echo 90)"
+   if [[ ! "$ALERT_DISK_PERCENT" =~ ^[0-9]+$ ]] || [ "$ALERT_DISK_PERCENT" -gt 100 ]; then
+      err "Invalid disk threshold: $ALERT_DISK_PERCENT"
+      return 1
+   fi
+
+   write_config
+   sudo install -m 644 "$SRC_DIR/server-alerts.service" "$UNIT"
+   # Report unattended-upgrades results after every run.
+   sudo install -d -m 755 "$(dirname "$APT_DROPIN")"
+   printf '# Managed by dotfiles-server\n[Service]\nExecStopPost=-%s upgrades-report\n' "$BIN" |
+      sudo tee "$APT_DROPIN" >/dev/null
+   sudo systemctl daemon-reload
+   sudo systemctl enable server-alerts >/dev/null 2>&1
+   sudo systemctl restart server-alerts
+   setup_fail2ban_hook
+
+   sudo "$BIN" send "✅ Alerts configured. Open the menu: /menu"
+   echo "   📨 Test message sent"
+}
+
+verify() {
+   local mode
+   section "🔍 Telegram alerts"
+   if [ "$DFS_MODE" = check ] && ! sudo test -f "$CONF"; then
+      info "Alerts are not configured — skipped (bash scripts/services/alerts.sh)"
+      return 0
+   fi
+
+   if [ -x "$BIN" ]; then
+      pass "$("$BIN" version 2>/dev/null || echo server-alerts) installed"
+   else
+      fail "$BIN is missing"
+   fi
+
+   mode=$(sudo stat -c '%a' "$CONF" 2>/dev/null || true)
+   if [ "$mode" = 600 ]; then
+      pass "$CONF (mode 600)"
+   else
+      fail "$CONF missing or not mode 600 (${mode:-missing})"
+   fi
+
+   if systemctl is-active --quiet server-alerts && systemctl is-enabled --quiet server-alerts; then
+      pass "server-alerts.service is active and enabled"
+   else
+      fail "server-alerts.service is NOT active/enabled (journalctl -u server-alerts)"
+   fi
+
+   if sudo "$BIN" whoami >/dev/null 2>&1; then
+      pass "bot token is valid ($(sudo "$BIN" whoami))"
+   else
+      fail "bot token check failed (sudo $BIN whoami)"
+   fi
+
+   if [ -f "$APT_DROPIN" ]; then
+      pass "unattended-upgrades reports hooked"
+   else
+      fail "$APT_DROPIN is missing"
+   fi
+
+   if [ "$(current ALERT_FAIL2BAN)" = 1 ]; then
+      if fail2ban_actions | grep -qw 'server-alerts'; then
+         pass "fail2ban ban alerts are active in the sshd jail"
+      else
+         fail "fail2ban ban alerts are enabled, but the sshd jail has no server-alerts action"
+      fi
+   fi
+
+   info "Bot: /menu /status /stats /top /docker /services /logs /updates /backup /bans /reboot · logs: journalctl -u server-alerts"
+   check_summary
+}
+
+run_main "$@"

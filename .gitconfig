@@ -23,10 +23,16 @@
 	prune = true
 
 [merge]
-	conflictstyle = zdiff3
+	# zdiff3 needs git >= 2.35 (Ubuntu 22.04 ships 2.34); scripts/dotfiles.sh
+	# sets it in ~/.gitconfig.local when the installed git supports it.
+	conflictstyle = diff3
 
 [rerere]
 	enabled = true
 
 [color]
 	ui = auto
+
+# Per-server settings: user.name/email, zdiff3. Must stay last to win.
+[include]
+	path = ~/.gitconfig.local

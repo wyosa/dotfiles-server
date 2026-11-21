@@ -1,4 +1,6 @@
 # ── Listing ────────────────────────────────────────────────
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
 alias ll='ls -lah'
 alias la='ls -A'
 alias lf='ls -alF'
@@ -11,13 +13,14 @@ alias ...='cd ../..'
 alias ....='cd ../../..'
 
 # ── System ─────────────────────────────────────────────────
-alias reboot='sudo reboot'
+alias reboot='sudo reboot'   # molly-guard asks for the hostname first
 alias update='sudo apt update && sudo apt upgrade -y'
 alias cleanup='sudo apt autoremove -y && sudo apt autoclean'
 
-install() { sudo apt install "$@"; }
-uninstall() { sudo apt remove "$@"; }
-search() { apt search "$@"; }
+# not install/search — `install` would shadow /usr/bin/install
+apti() { sudo apt install "$@"; }
+aptr() { sudo apt remove "$@"; }
+apts() { apt search "$@"; }
 
 # ── Docker ─────────────────────────────────────────────────
 # no sudo here — docker.sh adds your user to the docker group

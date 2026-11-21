@@ -1,0 +1,68 @@
+#!/bin/bash
+# Managed by dotfiles-server (scripts/services/backup.sh).
+#
+#   server-backup               back up BACKUP_PATHS and apply retention (the timer runs this)
+#   server-backup init          create the repository if it does not exist
+#   server-backup <restic args> any restic command with the config loaded, e.g.
+#                               snapshots · check · restore latest --target /tmp/restore
+set -Eeuo pipefail
+
+CONF=/etc/restic/env
+EXCLUDES=/etc/restic/excludes
+HOOKS=/etc/restic/hooks.d
+
+if [ ! -r "$CONF" ]; then
+   echo "server-backup: cannot read $CONF (run as root)" >&2
+   exit 1
+fi
+set -a
+# shellcheck source=/dev/null
+. "$CONF"
+set +a
+
+notify() {
+   if command -v server-alerts >/dev/null 2>&1; then
+      server-alerts send "$1" >/dev/null 2>&1 || true
+   fi
+}
+
+run_backup() {
+   local paths=() path
+   for path in ${BACKUP_PATHS:-/etc}; do
+      if [ -e "$path" ]; then
+         paths+=("$path")
+      fi
+   done
+   if [ ${#paths[@]} -eq 0 ]; then
+      echo "server-backup: none of BACKUP_PATHS exist" >&2
+      return 1
+   fi
+
+   # Executables here run first, e.g. database dumps into a backed-up path.
+   if [ -d "$HOOKS" ]; then
+      run-parts --exit-on-error "$HOOKS"
+   fi
+
+   restic backup --tag server-backup --exclude-caches --exclude-file "$EXCLUDES" "${paths[@]}"
+   restic forget --tag server-backup --prune \
+      --keep-daily "${BACKUP_KEEP_DAILY:-7}" \
+      --keep-weekly "${BACKUP_KEEP_WEEKLY:-4}" \
+      --keep-monthly "${BACKUP_KEEP_MONTHLY:-6}"
+}
+
+case "${1:-run}" in
+   run)
+      trap 'notify "❌ Backup failed — journalctl -u server-backup"' ERR
+      run_backup
+      ;;
+   init)
+      if restic cat config >/dev/null 2>&1; then
+         echo "Repository already exists: $RESTIC_REPOSITORY"
+      else
+         restic init
+      fi
+      ;;
+   *)
+      exec restic "$@"
+      ;;
+esac

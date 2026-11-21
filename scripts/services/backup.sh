@@ -1,0 +1,222 @@
+#!/bin/bash
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$SCRIPT_DIR/../lib/common.sh"
+
+# Daily restic backups. Settings: RESTIC_REPOSITORY, RESTIC_PASSWORD,
+# BACKUP_PATHS, BACKUP_TIME, BACKUP_KEEP_{DAILY,WEEKLY,MONTHLY}
+# (+ AWS_* for s3:, B2_* for b2: repositories).
+
+CONF_DIR=/etc/restic
+CONF="$CONF_DIR/env"
+EXCLUDES="$CONF_DIR/excludes"
+HOOKS="$CONF_DIR/hooks.d"
+WRAPPER=/usr/local/sbin/server-backup
+SERVICE=/etc/systemd/system/server-backup.service
+TIMER=/etc/systemd/system/server-backup.timer
+
+current() {
+   sudo test -f "$CONF" || return 0
+   (set +u; . /dev/stdin; printf '%s' "${!1:-}") < <(sudo cat "$CONF")
+}
+
+ask_password() {
+   local saved confirm
+   saved=$(current RESTIC_PASSWORD)
+   if [ -n "${RESTIC_PASSWORD:-}" ]; then
+      return 0
+   fi
+   if [ -n "$saved" ]; then
+      RESTIC_PASSWORD=$saved
+      echo "   🔑 Keeping the current repository password"
+      return 0
+   fi
+   if [ "$NONINTERACTIVE" = 1 ]; then
+      err "RESTIC_PASSWORD is required in non-interactive mode"
+      return 1
+   fi
+   read -rsp "   Repository password (hidden; Enter to generate one): " RESTIC_PASSWORD || RESTIC_PASSWORD=""
+   echo ""
+   if [ -z "$RESTIC_PASSWORD" ]; then
+      RESTIC_PASSWORD=$(head -c 32 /dev/urandom | base64 | tr -d '/+=' | head -c 32)
+      echo ""
+      warn "Generated password — store it in your password manager NOW."
+      warn "Without it the backups cannot be restored:"
+      echo ""
+      echo "      $RESTIC_PASSWORD"
+      echo ""
+      ask_yn PASSWORD_SAVED "   I have saved the password" n
+      if [ "$PASSWORD_SAVED" != 1 ]; then
+         err "Aborted — nothing was changed"
+         return 1
+      fi
+   else
+      read -rsp "   Repeat password: " confirm || confirm=""
+      echo ""
+      if [ "$confirm" != "$RESTIC_PASSWORD" ]; then
+         err "Passwords do not match"
+         return 1
+      fi
+   fi
+}
+
+write_config() {
+   local tmp key
+   tmp=$(mktemp)
+   {
+      echo "# Managed by dotfiles-server (scripts/services/backup.sh)"
+      for key in RESTIC_REPOSITORY RESTIC_PASSWORD BACKUP_PATHS BACKUP_TIME \
+                 BACKUP_KEEP_DAILY BACKUP_KEEP_WEEKLY BACKUP_KEEP_MONTHLY \
+                 AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY B2_ACCOUNT_ID B2_ACCOUNT_KEY; do
+         if [ -n "${!key:-}" ]; then
+            printf '%s=%q\n' "$key" "${!key}"
+         fi
+      done
+   } >"$tmp"
+   sudo install -d -m 700 "$CONF_DIR"
+   sudo install -m 600 -o root -g root "$tmp" "$CONF"
+   rm -f "$tmp"
+}
+
+install_units() {
+   sudo tee "$SERVICE" >/dev/null <<EOF
+# Managed by dotfiles-server
+[Unit]
+Description=Restic backup (server-backup)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$WRAPPER run
+Nice=10
+IOSchedulingClass=idle
+EOF
+   sudo tee "$TIMER" >/dev/null <<EOF
+# Managed by dotfiles-server
+[Unit]
+Description=Daily restic backup
+
+[Timer]
+OnCalendar=*-*-* $BACKUP_TIME:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now server-backup.timer >/dev/null 2>&1
+}
+
+apply() {
+   local saved_repo
+   echo "💾 Backups (restic)"
+   apt_install restic
+
+   saved_repo=$(current RESTIC_REPOSITORY)
+   echo "   Repository examples: /mnt/backup/restic · sftp:user@host:/srv/restic"
+   echo "                        s3:https://s3.eu-central-1.amazonaws.com/bucket/server · rest:https://host:8000/"
+   ask RESTIC_REPOSITORY "   Repository" "$saved_repo"
+   if [ -z "$RESTIC_REPOSITORY" ]; then
+      err "RESTIC_REPOSITORY is required"
+      return 1
+   fi
+   case "$RESTIC_REPOSITORY" in
+      s3:*)
+         ask AWS_ACCESS_KEY_ID "   S3 access key id" "$(current AWS_ACCESS_KEY_ID)"
+         : "${AWS_SECRET_ACCESS_KEY:=$(current AWS_SECRET_ACCESS_KEY)}"
+         [ -n "$AWS_SECRET_ACCESS_KEY" ] || unset AWS_SECRET_ACCESS_KEY
+         ask_secret AWS_SECRET_ACCESS_KEY "   S3 secret access key (hidden)"
+         ;;
+      b2:*)
+         ask B2_ACCOUNT_ID "   B2 account id" "$(current B2_ACCOUNT_ID)"
+         : "${B2_ACCOUNT_KEY:=$(current B2_ACCOUNT_KEY)}"
+         [ -n "$B2_ACCOUNT_KEY" ] || unset B2_ACCOUNT_KEY
+         ask_secret B2_ACCOUNT_KEY "   B2 account key (hidden)"
+         ;;
+      sftp:*)
+         info "root must reach the host without a password: sudo ssh ${RESTIC_REPOSITORY#sftp:}"
+         ;;
+   esac
+   ask_password
+   ask BACKUP_PATHS "   Paths to back up" "$(current BACKUP_PATHS | grep . || echo "/etc /home /root /srv /opt")"
+   ask BACKUP_TIME "   Daily backup time (HH:MM)" "$(current BACKUP_TIME | grep . || echo 03:30)"
+   if [[ ! "$BACKUP_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+      err "Invalid BACKUP_TIME: $BACKUP_TIME"
+      return 1
+   fi
+   BACKUP_KEEP_DAILY=${BACKUP_KEEP_DAILY:-$(current BACKUP_KEEP_DAILY | grep . || echo 7)}
+   BACKUP_KEEP_WEEKLY=${BACKUP_KEEP_WEEKLY:-$(current BACKUP_KEEP_WEEKLY | grep . || echo 4)}
+   BACKUP_KEEP_MONTHLY=${BACKUP_KEEP_MONTHLY:-$(current BACKUP_KEEP_MONTHLY | grep . || echo 6)}
+
+   write_config
+   sudo install -m 755 "$DFS_ROOT/scripts/bin/server-backup" "$WRAPPER"
+   sudo install -d -m 700 "$HOOKS"
+   if ! sudo test -f "$EXCLUDES"; then
+      printf '%s\n' '/home/*/.cache' '/root/.cache' '**/node_modules' '**/.venv' |
+         sudo tee "$EXCLUDES" >/dev/null
+   fi
+   sudo "$WRAPPER" init
+   install_units
+   echo "   ⏰ Daily at $BACKUP_TIME (±30m), keep ${BACKUP_KEEP_DAILY}d/${BACKUP_KEEP_WEEKLY}w/${BACKUP_KEEP_MONTHLY}m"
+
+   ask_yn BACKUP_RUN_NOW "   Run the first backup now?" y
+   if [ "$BACKUP_RUN_NOW" = 1 ]; then
+      echo "   ⏳ Backing up..."
+      if sudo systemctl start server-backup.service; then
+         sudo "$WRAPPER" snapshots --compact | tail -n 4
+      else
+         err "First backup failed: journalctl -u server-backup -n 50"
+      fi
+   fi
+}
+
+verify() {
+   local mode result
+   section "🔍 Backups"
+   if [ "$DFS_MODE" = check ] && ! sudo test -f "$CONF"; then
+      info "Backups are not configured — skipped (bash scripts/services/backup.sh)"
+      return 0
+   fi
+
+   if command -v restic >/dev/null; then
+      pass "$(restic version | awk '{print $1 " " $2}')"
+   else
+      fail "restic is not installed"
+   fi
+
+   mode=$(sudo stat -c '%a' "$CONF" 2>/dev/null || true)
+   if [ "$mode" = 600 ]; then
+      pass "$CONF (mode 600)"
+   else
+      fail "$CONF missing or not mode 600 (${mode:-missing})"
+   fi
+
+   if sudo "$WRAPPER" cat config >/dev/null 2>&1; then
+      pass "repository is reachable: $(current RESTIC_REPOSITORY)"
+   else
+      fail "repository is not reachable (sudo server-backup snapshots)"
+   fi
+
+   if systemctl is-enabled --quiet server-backup.timer && systemctl is-active --quiet server-backup.timer; then
+      pass "server-backup.timer is active ($(systemctl show server-backup.timer -p NextElapseUSecRealtime --value 2>/dev/null | grep . || echo 'next run scheduled'))"
+   else
+      fail "server-backup.timer is not active"
+   fi
+
+   result=$(systemctl show server-backup.service -p Result --value 2>/dev/null || true)
+   if [ "$(systemctl show server-backup.service -p ExecMainStartTimestampMonotonic --value 2>/dev/null)" = 0 ]; then
+      info "no backup has run since boot"
+   elif [ "$result" = success ]; then
+      pass "last backup succeeded"
+   else
+      fail "last backup failed: $result (journalctl -u server-backup)"
+   fi
+
+   info "sudo server-backup snapshots · sudo server-backup restore latest --target /tmp/restore"
+   check_summary
+}
+
+run_main "$@"

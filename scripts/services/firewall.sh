@@ -4,116 +4,96 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
-echo "🧱 Starting UFW firewall setup..."
-echo ""
+apply() {
+   local ports rule
+   echo "🧱 UFW firewall"
+   apt_install ufw
 
-# ── Install ────────────────────────────────────────────────
-if command -v ufw &>/dev/null; then
-   echo "📌 UFW is already installed"
-else
-   echo "📦 Installing ufw..."
-   sudo apt update -qq && sudo apt install -y -qq ufw
-   echo "✅ UFW installed"
-fi
+   # Abort before changing policy if the SSH configuration cannot be read.
+   ports=$(ssh_ports)
+   [ -n "$ports" ] || { err "Cannot determine SSH ports"; exit 1; }
 
-echo ""
-
-# ── Configure rules ────────────────────────────────────────
-echo "🔧 Configuring rules..."
-
-# Abort before changing policy if the SSH configuration cannot be read.
-SSH_PORTS=$(ssh_ports)
-[ -n "$SSH_PORTS" ] || { err "Cannot determine SSH ports"; exit 1; }
-
-# Allow configured ports and the active session before enabling the firewall.
-for port in $SSH_PORTS; do
-   sudo ufw limit "$port/tcp"
-done
-
-# default policies
-sudo ufw default deny incoming
-sudo ufw default allow outgoing
-echo "   🔒 Default: deny incoming, allow outgoing"
-
-echo "   🔑 SSH ports allowed with rate-limit: $(printf '%s\n' "$SSH_PORTS" | paste -sd, -)"
-
-# common services (optional, uncomment as needed)
-# sudo ufw allow http
-# sudo ufw allow https
-# sudo ufw allow 8080
-
-echo ""
-
-# ── Enable ─────────────────────────────────────────────────
-if sudo ufw status | grep -q "Status: active"; then
-   echo "📌 UFW is already active"
-else
-   echo "⚡ Enabling UFW..."
-   sudo ufw --force enable
-   echo "✅ UFW enabled"
-fi
-
-echo ""
-
-# ── Verification ───────────────────────────────────────────
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "🔍 Running verification checks..."
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
-
-# 1. UFW installed
-echo "1️⃣  UFW binary"
-if command -v ufw &>/dev/null; then
-   pass "ufw found at $(command -v ufw)"
-else
-   fail "ufw not found"
-fi
-
-# 2. UFW active
-echo "2️⃣  Firewall status"
-if sudo ufw status | grep -q "Status: active"; then
-   pass "UFW is active"
-else
-   fail "UFW is NOT active"
-fi
-
-# 3. Default deny incoming
-echo "3️⃣  Default incoming policy"
-if sudo ufw status verbose | grep -qi "deny (incoming)"; then
-   pass "default deny incoming"
-else
-   fail "default incoming policy is not deny"
-fi
-
-# 4. SSH allowed (ALLOW or LIMIT)
-echo "4️⃣  SSH rule"
-for port in $SSH_PORTS; do
-   if sudo ufw status | grep -qE "^${port}/tcp[[:space:]].*(ALLOW|LIMIT)"; then
-      pass "SSH port $port is allowed"
+   # Allow configured ports and the active session before enabling the firewall.
+   # shellcheck disable=SC2086  # one port per word
+   ufw_allow_ssh $ports
+   if ssh_tailscale_only; then
+      echo "   🔑 SSH ports (Tailscale only): $(printf '%s\n' "$ports" | paste -sd, -)"
    else
-      fail "SSH rule for port $port not found"
+      echo "   🔑 SSH ports (rate-limited): $(printf '%s\n' "$ports" | paste -sd, -)"
    fi
-done
 
-# 5. Enabled on boot
-echo "5️⃣  Autostart on boot"
-if systemctl is-enabled --quiet ufw 2>/dev/null; then
-   pass "ufw.service is enabled"
-else
-   fail "ufw.service is NOT enabled for autostart"
-fi
+   sudo ufw default deny incoming >/dev/null
+   sudo ufw default allow outgoing >/dev/null
+   echo "   🔒 Default: deny incoming, allow outgoing"
 
-# ── Summary ────────────────────────────────────────────────
-check_summary
-echo ""
+   # Extra rules, e.g. UFW_ALLOW="80/tcp 443/tcp 51820/udp"
+   ask UFW_ALLOW "   Extra ports to open, space-separated (e.g. 80/tcp 443/tcp; Enter to skip)"
+   for rule in ${UFW_ALLOW//,/ }; do
+      if [[ ! "$rule" =~ ^[0-9]+(:[0-9]+)?(/(tcp|udp))?$ ]]; then
+         err "Invalid port rule: $rule (expected 80/tcp, 6000:6010/udp, 443)"
+         exit 1
+      fi
+      sudo ufw allow "$rule" >/dev/null
+      echo "   ➕ $rule"
+   done
 
-# ── Current rules ──────────────────────────────────────────
-echo "📋 Current rules:"
-sudo ufw status numbered
-echo "Docker-published ports are controlled by Compose bindings, not UFW INPUT rules."
-echo ""
-echo "💡 Add more rules:"
-echo "   sudo ufw allow http"
-echo "   sudo ufw allow https"
-echo "   sudo ufw allow from 192.168.1.0/24"
-echo "   sudo ufw delete <number>"
+   if ufw_active; then
+      echo "📌 UFW is already active"
+   else
+      sudo ufw --force enable
+   fi
+}
+
+verify() {
+   local ports port rule
+   section "🔍 Firewall"
+
+   if ! command -v ufw &>/dev/null; then
+      fail "ufw is not installed"
+      check_summary
+      return
+   fi
+
+   if ufw_active; then
+      pass "UFW is active"
+   else
+      fail "UFW is NOT active"
+   fi
+
+   if sudo ufw status verbose | grep -qi "deny (incoming)"; then
+      pass "default deny incoming"
+   else
+      fail "default incoming policy is not deny"
+   fi
+
+   ports=$(ssh_ports || true)
+   for port in $ports; do
+      if ufw_ssh_allowed "$port"; then
+         pass "SSH port $port is allowed$(ssh_tailscale_only && echo ' (tailscale0 only)')"
+      else
+         fail "SSH rule for port $port not found"
+      fi
+   done
+
+   for rule in ${UFW_ALLOW//,/ }; do
+      if sudo ufw status | grep -qE "^${rule}[[:space:]]+ALLOW"; then
+         pass "$rule is open"
+      else
+         fail "$rule from UFW_ALLOW is not open"
+      fi
+   done
+
+   if systemctl is-enabled --quiet ufw 2>/dev/null; then
+      pass "ufw.service is enabled"
+   else
+      fail "ufw.service is NOT enabled for autostart"
+   fi
+
+   echo ""
+   echo "📋 Current rules:"
+   sudo ufw status numbered | sed 's/^/   /'
+   echo "   Docker-published ports bypass UFW; bind them to 127.0.0.1 unless they must be public."
+   check_summary
+}
+
+run_main "$@"

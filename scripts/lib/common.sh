@@ -5,18 +5,50 @@
 # Shared helpers for dotfiles-server scripts.
 # Source from other scripts: . "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
 
+DFS_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Markers shared between scripts (e.g. SSH restricted to Tailscale).
+DFS_STATE_DIR=/etc/dotfiles-server
+SSH_TAILSCALE_ONLY_MARKER="$DFS_STATE_DIR/ssh-tailscale-only"
+
 # ── Colors ─────────────────────────────────────────────────
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m'
+if [ -t 1 ]; then
+   RED='\033[0;31m'
+   GREEN='\033[0;32m'
+   YELLOW='\033[1;33m'
+   CYAN='\033[0;36m'
+   BOLD='\033[1m'
+   NC='\033[0m'
+else
+   RED='' GREEN='' YELLOW='' CYAN='' BOLD='' NC=''
+fi
 
 info()  { echo -e "${CYAN}ℹ️  $1${NC}"; }
 ok()    { echo -e "${GREEN}✅ $1${NC}"; }
 warn()  { echo -e "${YELLOW}⚠️  $1${NC}"; }
-err()   { echo -e "${RED}❌ $1${NC}"; }
+err()   { echo -e "${RED}❌ $1${NC}" >&2; }
+
+section() {
+   echo ""
+   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+   echo "$1"
+   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+   echo ""
+}
+
+# ── PATH ───────────────────────────────────────────────────
+# Debian leaves /usr/sbin out of a normal user's PATH, so `command -v ufw`
+# fails even when ufw is installed.
+case ":$PATH:" in
+   *:/usr/sbin:*) ;;
+   *) PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin" ;;
+esac
+export PATH
+
+# ── Privileges ─────────────────────────────────────────────
+# Minimal Debian installs have no sudo; as root just run the command.
+if [ "$(id -u)" -eq 0 ] && ! command -v sudo >/dev/null 2>&1; then
+   sudo() { "$@"; }
+fi
 
 # ── Verification counters ──────────────────────────────────
 # NB: use pre-increment — ((var++)) returns exit 1 when var=0
@@ -29,16 +61,158 @@ fail() { echo "   ❌ $1"; ((++CHECKS_FAILED)); }
 
 check_summary() {
    echo ""
-   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
    if [ "$CHECKS_FAILED" -eq 0 ]; then
       echo "🎉 All $CHECKS_PASSED checks passed!"
    else
       echo "⚠️  $CHECKS_PASSED passed, $CHECKS_FAILED failed"
    fi
-   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
    [ "$CHECKS_FAILED" -eq 0 ]
 }
 
+# ── Config & prompts ───────────────────────────────────────
+# Settings come from the environment or server.env (see server.env.example).
+# Environment wins: KEY=value bash install.sh overrides server.env.
+NONINTERACTIVE="${NONINTERACTIVE:-0}"
+[ -t 0 ] || NONINTERACTIVE=1
+export NONINTERACTIVE
+
+load_config() {
+   local file="${DFS_CONFIG:-$DFS_ROOT/server.env}" line key
+   [ "${DFS_CONFIG_LOADED:-}" = 1 ] && return 0
+   export DFS_CONFIG_LOADED=1
+   if [ ! -f "$file" ]; then
+      if [ -n "${DFS_CONFIG:-}" ]; then
+         err "Config not found: $file"
+         exit 1
+      fi
+      return 0
+   fi
+   while IFS= read -r line || [ -n "$line" ]; do
+      [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)= ]] || continue
+      key=${BASH_REMATCH[1]}
+      [ -n "${!key+x}" ] && continue
+      eval "export ${line#"${line%%[![:space:]]*}"}"
+   done < "$file"
+}
+
+# ask VAR "Question" [default]
+# Keeps a value that is already set (environment / server.env), uses the
+# default in non-interactive mode, otherwise prompts.
+ask() {
+   local __var=$1 __question=$2 __default=${3:-} __answer
+   if [ -n "${!__var+x}" ]; then
+      echo "$__question: ${!__var} (from config)"
+      return 0
+   fi
+   if [ "$NONINTERACTIVE" = 1 ]; then
+      printf -v "$__var" '%s' "$__default"
+      return 0
+   fi
+   read -rp "$__question${__default:+ [$__default]}: " __answer || __answer=""
+   printf -v "$__var" '%s' "${__answer:-$__default}"
+}
+
+# ask_secret VAR "Question" — like ask, but input is hidden and never echoed.
+ask_secret() {
+   local __var=$1 __question=$2 __answer
+   [ -n "${!__var+x}" ] && return 0
+   if [ "$NONINTERACTIVE" = 1 ]; then
+      printf -v "$__var" '%s' ""
+      return 0
+   fi
+   read -rsp "$__question: " __answer || __answer=""
+   echo ""
+   printf -v "$__var" '%s' "$__answer"
+}
+
+# ask_yn VAR "Question" y|n — sets VAR to 1 or 0.
+ask_yn() {
+   local __var=$1 __question=$2 __default=${3:-n} __answer __hint="[y/N]"
+   [ "$__default" = y ] && __hint="[Y/n]"
+   if [ -n "${!__var+x}" ]; then
+      __answer=${!__var}
+   elif [ "$NONINTERACTIVE" = 1 ]; then
+      __answer=$__default
+   else
+      read -rp "$__question $__hint: " __answer || __answer=""
+      __answer=${__answer:-$__default}
+   fi
+   case "${__answer,,}" in
+      1|y|yes|true|on) printf -v "$__var" 1 ;;
+      *) printf -v "$__var" 0 ;;
+   esac
+}
+
+# ── Step scripts ───────────────────────────────────────────
+# Every step script defines apply() and verify() and ends with: run_main "$@"
+#   --check   only run verify() (no changes)
+#   --yes     non-interactive: values from env/server.env, defaults otherwise
+DFS_MODE=apply
+
+run_main() {
+   local arg
+   for arg in "$@"; do
+      case "$arg" in
+         --check) DFS_MODE=check ;;
+         -y|--yes) NONINTERACTIVE=1 ;;
+         -h|--help)
+            echo "Usage: $(basename "$0") [--check] [--yes]"
+            exit 0
+            ;;
+         *)
+            err "Unknown option: $arg"
+            exit 2
+            ;;
+      esac
+   done
+   load_config
+   if [ "$DFS_MODE" = check ]; then
+      verify
+      return
+   fi
+   apply
+   verify
+}
+
+# ── APT ────────────────────────────────────────────────────
+pkg_installed() {
+   [ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null)" = installed ]
+}
+
+# Runs once per install.sh run (DFS_APT_STAMP) or once per script.
+# Pass --force after adding a repository.
+apt_update() {
+   if [ "${1:-}" != --force ]; then
+      [ "${DFS_APT_UPDATED:-0}" = 1 ] && return 0
+      [ -n "${DFS_APT_STAMP:-}" ] && [ -f "$DFS_APT_STAMP" ] && return 0
+   fi
+   # One broken third-party repo must not stop the whole setup; a package
+   # that really cannot be found still fails in apt_install.
+   if ! sudo apt-get update -qq; then
+      warn "apt-get update reported errors — continuing with the package lists it could fetch"
+   fi
+   DFS_APT_UPDATED=1
+   if [ -n "${DFS_APT_STAMP:-}" ]; then
+      touch "$DFS_APT_STAMP"
+   fi
+}
+
+# Installs only missing packages, never stops on interactive prompts.
+apt_install() {
+   local missing=() pkg
+   for pkg in "$@"; do
+      pkg_installed "$pkg" || missing+=("$pkg")
+   done
+   [ ${#missing[@]} -eq 0 ] && return 0
+   apt_update
+   sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+      "${missing[@]}"
+}
+
+# ── SSH & UFW ──────────────────────────────────────────────
 # Include the port of the active session (also covers SSH socket activation).
 ssh_ports() {
    local config session_port
@@ -48,16 +222,56 @@ ssh_ports() {
       awk '/^[0-9]+$/ && $1 > 0 && $1 < 65536 && !seen[$1]++ {print $1}'
 }
 
+ssh_tailscale_only() { [ -f "$SSH_TAILSCALE_ONLY_MARKER" ]; }
+
+ufw_active() {
+   command -v ufw >/dev/null 2>&1 && sudo ufw status | grep -q '^Status: active'
+}
+
+# Open SSH ports: rate-limited from anywhere, or only on tailscale0 once
+# SSH was restricted to Tailscale (scripts/services/tailscale.sh).
+ufw_allow_ssh() {
+   local port
+   for port in "$@"; do
+      if ssh_tailscale_only; then
+         sudo ufw allow in on tailscale0 to any port "$port" proto tcp >/dev/null
+      else
+         sudo ufw limit "$port/tcp" >/dev/null
+      fi
+   done
+}
+
+ufw_ssh_allowed() {
+   local port=$1 status
+   status=$(sudo ufw status)
+   if ssh_tailscale_only; then
+      grep -qE "^${port}/tcp on tailscale0[[:space:]]+(ALLOW|LIMIT)" <<<"$status"
+   else
+      grep -qE "^${port}/tcp[[:space:]]+(ALLOW|LIMIT)" <<<"$status"
+   fi
+}
+
 # ── OS Detection ───────────────────────────────────────────
 # Sets OS_ID, OS_VERSION, OS_CODENAME
 detect_os() {
    if [ -f /etc/os-release ]; then
       . /etc/os-release
       OS_ID="$ID"
-      OS_VERSION="$VERSION_ID"
+      OS_VERSION="${VERSION_ID:-unknown}"
       OS_CODENAME="${VERSION_CODENAME:-unknown}"
    else
       err "Cannot detect OS — /etc/os-release not found"
       exit 1
    fi
+}
+
+require_supported_os() {
+   detect_os
+   case "$OS_ID" in
+      ubuntu|debian) ;;
+      *)
+         err "Unsupported OS: $OS_ID (only Ubuntu/Debian supported)"
+         exit 1
+         ;;
+   esac
 }

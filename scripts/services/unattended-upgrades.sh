@@ -4,104 +4,70 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
-echo "🔄 Starting unattended-upgrades setup..."
-echo ""
-
-# ── Install ────────────────────────────────────────────────
-if dpkg -s unattended-upgrades &>/dev/null; then
-   echo "📌 unattended-upgrades is already installed"
-else
-   echo "📦 Installing unattended-upgrades..."
-   sudo apt update -qq && sudo apt install -y -qq unattended-upgrades
-   echo "✅ unattended-upgrades installed"
-fi
-
-echo ""
-
-# ── Configure ──────────────────────────────────────────────
-echo "🔧 Configuring auto-updates..."
-
 AUTOUPGRADE_FILE="/etc/apt/apt.conf.d/20auto-upgrades"
-sudo tee "$AUTOUPGRADE_FILE" >/dev/null <<EOF
+
+apply() {
+   echo "🔄 Unattended upgrades"
+   apt_install unattended-upgrades
+
+   sudo tee "$AUTOUPGRADE_FILE" >/dev/null <<EOF
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 APT::Periodic::Download-Upgradeable-Packages "1";
 EOF
 
-# NB: we deliberately do NOT rewrite /etc/apt/apt.conf.d/50unattended-upgrades.
-# The package's default template already has the correct per-OS origins
-# (Debian security needs label=Debian-Security, which a hand-written
-# "${ORIGIN}:${codename}-security" entry silently fails to match).
+   # NB: we deliberately do NOT rewrite /etc/apt/apt.conf.d/50unattended-upgrades.
+   # The package's default template already has the correct per-OS origins
+   # (Debian security needs label=Debian-Security, which a hand-written
+   # "${ORIGIN}:${codename}-security" entry silently fails to match).
+   echo "   📄 $AUTOUPGRADE_FILE — daily security updates, no automatic reboot"
 
-UNATTENDED_FILE="/etc/apt/apt.conf.d/50unattended-upgrades"
+   sudo systemctl enable unattended-upgrades apt-daily.timer apt-daily-upgrade.timer
+   sudo systemctl restart unattended-upgrades
+}
 
-echo "   📄 Auto-upgrade config: $AUTOUPGRADE_FILE"
-echo "   📄 Origins config:    $UNATTENDED_FILE (package default, untouched)"
-echo "   🔒 Security updates: auto"
-echo "   🔒 Reboot: manual (Automatic-Reboot = false by default)"
-echo ""
+verify() {
+   local value
+   section "🔍 Unattended upgrades"
 
-# ── Enable ─────────────────────────────────────────────────
-echo "⚙️  Enabling service..."
-sudo systemctl enable unattended-upgrades 2>/dev/null || true
-sudo systemctl restart unattended-upgrades 2>/dev/null || true
-echo "✅ Service enabled"
+   if pkg_installed unattended-upgrades; then
+      pass "unattended-upgrades is installed"
+   else
+      fail "unattended-upgrades is NOT installed"
+   fi
 
-echo ""
+   # Effective APT config, not just our file (another file may override it).
+   eval "$(apt-config shell value APT::Periodic::Unattended-Upgrade)"
+   if [ "${value:-0}" != 0 ]; then
+      pass "periodic unattended-upgrade enabled"
+   else
+      fail "APT::Periodic::Unattended-Upgrade is disabled"
+   fi
 
-# ── Verification ───────────────────────────────────────────
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "🔍 Running verification checks..."
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
+   if apt-config dump | grep -E '^Unattended-Upgrade::(Origins-Pattern|Allowed-Origins)' | grep -qi security; then
+      pass "security origin is allowed"
+   else
+      fail "no security origin in Unattended-Upgrade::Origins-Pattern/Allowed-Origins"
+   fi
 
-# 1. Package installed
-echo "1️⃣  Package"
-if dpkg -s unattended-upgrades &>/dev/null; then
-   pass "unattended-upgrades is installed"
-else
-   fail "unattended-upgrades is NOT installed"
-fi
+   if systemctl is-enabled --quiet apt-daily-upgrade.timer && systemctl is-active --quiet apt-daily-upgrade.timer; then
+      pass "apt-daily-upgrade.timer is active"
+   else
+      fail "apt-daily-upgrade.timer is not active"
+   fi
 
-# 2. Auto-upgrade config
-echo "2️⃣  Periodic config"
-if [ -f "$AUTOUPGRADE_FILE" ] && grep -q 'Unattended-Upgrade "1"' "$AUTOUPGRADE_FILE"; then
-   pass "periodic unattended-upgrade enabled"
-else
-   fail "periodic config missing or disabled"
-fi
+   if sudo unattended-upgrades --dry-run &>/dev/null; then
+      pass "dry run succeeded"
+   else
+      fail "dry run failed (sudo unattended-upgrades --dry-run --debug)"
+   fi
 
-# 3. Allowed origins (from the package's default config)
-echo "3️⃣  Allowed origins"
-if [ -f "$UNATTENDED_FILE" ] && grep -q "security" "$UNATTENDED_FILE"; then
-   pass "security updates allowed (package default origins)"
-else
-   fail "security origin not found in $UNATTENDED_FILE"
-fi
+   if [ -f /var/run/reboot-required ]; then
+      warn "Reboot required: sudo reboot"
+   fi
+   info "Log: /var/log/unattended-upgrades/unattended-upgrades.log"
+   check_summary
+}
 
-# 4. Dry run
-echo "4️⃣  Dry run"
-if sudo unattended-upgrades --dry-run &>/dev/null; then
-   pass "dry run succeeded"
-else
-   fail "dry run failed"
-fi
-
-# 5. Log exists
-echo "5️⃣  Log file"
-if [ -f /var/log/unattended-upgrades/unattended-upgrades.log ]; then
-   pass "log file exists"
-else
-   pass "log file will be created on first run"
-fi
-
-# ── Summary ────────────────────────────────────────────────
-check_summary
-echo ""
-echo "💡 Check logs:"
-echo "   cat /var/log/unattended-upgrades/unattended-upgrades.log"
-echo ""
-echo "⚠️  Automatic reboot is DISABLED."
-echo "   After kernel updates, reboot manually:"
-echo "   sudo reboot"
+run_main "$@"

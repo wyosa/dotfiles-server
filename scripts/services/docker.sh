@@ -4,107 +4,98 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
-echo "🚀 Starting Docker & Docker Compose installation..."
-echo ""
+DOCKER_USER="${SUDO_USER:-$(id -un)}"
 
-# ── OS Detection ───────────────────────────────────────────
-detect_os
-
-case "$OS_ID" in
-   ubuntu) DOCKER_REPO="https://download.docker.com/linux/ubuntu" ;;
-   debian) DOCKER_REPO="https://download.docker.com/linux/debian" ;;
-   *)
-      echo "❌ Unsupported OS: $OS_ID (only Ubuntu/Debian)"
-      exit 1
-      ;;
-esac
-
-echo "   OS: $OS_ID $VERSION_ID ($OS_CODENAME)"
-echo ""
-
-# Install only missing components; keep an existing Docker engine.
 setup_repository() {
-   sudo apt update -qq
-   sudo apt install -y -qq ca-certificates curl
+   local repo="https://download.docker.com/linux/$OS_ID"
+   apt_install ca-certificates curl
    sudo install -m 0755 -d /etc/apt/keyrings
-   sudo curl -fsSL "$DOCKER_REPO/gpg" -o /etc/apt/keyrings/docker.asc
+   sudo curl -fsSL "$repo/gpg" -o /etc/apt/keyrings/docker.asc
    sudo chmod a+r /etc/apt/keyrings/docker.asc
    sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
 Types: deb
-URIs: $DOCKER_REPO
+URIs: $repo
 Suites: $OS_CODENAME
 Components: stable
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
-   sudo apt update -qq
+   apt_update --force
 }
 
-if command -v docker >/dev/null; then
-   info "$(docker --version) is already installed"
-   if ! docker compose version >/dev/null 2>&1; then
-      info "Installing the missing Docker Compose plugin..."
-      setup_repository
-      sudo apt install -y -qq docker-compose-plugin
-   fi
-else
-   sudo apt remove -y docker.io docker-compose docker-compose-v2 docker-doc podman-docker containerd runc 2>/dev/null || true
-   setup_repository
-   sudo apt install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-fi
-
-sudo systemctl enable --now docker
-DOCKER_USER="${SUDO_USER:-$(id -un)}"
-sudo usermod -aG docker "$DOCKER_USER"
-
-# ── Verification ───────────────────────────────────────────
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "🔍 Running verification checks..."
-echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo ""
-
-# 1. Docker binary + version
-echo "1️⃣  Docker binary"
-if command -v docker &>/dev/null; then
-   pass "$(docker --version)"
-else
-   fail "docker binary not found"
-fi
-
-# 2. Docker daemon active and enabled
-echo "2️⃣  Docker service"
-if systemctl is-active --quiet docker && systemctl is-enabled --quiet docker; then
-   pass "docker.service is active and enabled on boot"
-else
-   fail "docker.service is NOT active/enabled"
-fi
-
-# 3. Docker Compose plugin
-echo "3️⃣  Docker Compose plugin"
-COMPOSE_VER=$(docker compose version --short 2>/dev/null || true)
-if [ -n "$COMPOSE_VER" ]; then
-   pass "Docker Compose v$COMPOSE_VER"
-else
-   fail "Docker Compose plugin not found"
-fi
-
-# 4. Container run test
-echo "4️⃣  Container run test"
-if sudo docker run --rm hello-world &>/dev/null; then
-   pass "hello-world container ran successfully"
-   sudo docker rmi hello-world &>/dev/null || true
-else
-   fail "hello-world container failed to run"
-fi
-
-# ── Summary ────────────────────────────────────────────────
-check_summary
-echo ""
-
-# ── Post-install notes ─────────────────────────────────────
-if [ "$DOCKER_USER" != root ]; then
-   echo "⚠️  Log out and log back in for docker group to take effect,"
-   echo "   or run: newgrp docker"
+apply() {
+   echo "🚀 Docker & Docker Compose (${OS_ID} ${OS_VERSION}, ${OS_CODENAME})"
    echo ""
-fi
 
-echo "🐳 Docker is ready!"
+   # Install only missing components; keep an existing Docker engine.
+   if command -v docker >/dev/null; then
+      info "$(docker --version) is already installed"
+      if ! docker compose version >/dev/null 2>&1; then
+         info "Installing the missing Docker Compose plugin..."
+         setup_repository
+         apt_install docker-compose-plugin
+      fi
+   else
+      sudo apt-get remove -y -qq docker.io docker-compose docker-compose-v2 docker-doc podman-docker containerd runc 2>/dev/null || true
+      setup_repository
+      apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+   fi
+
+   sudo systemctl enable --now docker
+   if [ "$DOCKER_USER" != root ]; then
+      sudo usermod -aG docker "$DOCKER_USER"
+   fi
+}
+
+verify() {
+   local compose_ver
+   section "🔍 Docker"
+   if [ "$DFS_MODE" = check ] && ! command -v docker >/dev/null; then
+      info "Docker is not installed — skipped"
+      return 0
+   fi
+
+   if command -v docker &>/dev/null; then
+      pass "$(docker --version)"
+   else
+      fail "docker binary not found"
+   fi
+
+   if systemctl is-active --quiet docker && systemctl is-enabled --quiet docker; then
+      pass "docker.service is active and enabled on boot"
+   else
+      fail "docker.service is NOT active/enabled"
+   fi
+
+   compose_ver=$(docker compose version --short 2>/dev/null || true)
+   if [ -n "$compose_ver" ]; then
+      pass "Docker Compose v$compose_ver"
+   else
+      fail "Docker Compose plugin not found"
+   fi
+
+   # --check stays offline: no image pulls.
+   if [ "$DFS_MODE" = check ]; then
+      if sudo docker info >/dev/null 2>&1; then
+         pass "docker daemon responds"
+      else
+         fail "docker daemon does not respond"
+      fi
+   elif sudo docker run --rm hello-world &>/dev/null; then
+      pass "hello-world container ran successfully"
+      sudo docker rmi hello-world &>/dev/null || true
+   else
+      fail "hello-world container failed to run"
+   fi
+
+   if [ "$DOCKER_USER" != root ] && ! id -nG "$DOCKER_USER" | grep -qw docker; then
+      fail "$DOCKER_USER is not in the docker group"
+   fi
+
+   if [ "$DFS_MODE" = apply ] && [ "$DOCKER_USER" != root ]; then
+      info "Log out and back in (or run: newgrp docker) for the docker group to take effect"
+   fi
+   check_summary
+}
+
+require_supported_os
+run_main "$@"
