@@ -43,3 +43,17 @@ see [`server.env.example`](server.env.example).
 | `tailscale` | VPN, optionally SSH only via the tailnet |
 
 `--all` runs the first eight.
+
+### Docs
+
+- [Shell](docs/shell.md) — bash, suggestions, fzf, tmux, vim
+- [System](docs/system.md) — swap, locale, journald, login summary
+- [SSH, firewall, fail2ban](docs/security.md)
+- [Updates](docs/updates.md) — security updates, automatic reboot
+- [Docker](docs/docker.md)
+- [Telegram bot](docs/telegram-bot.md)
+- [Backups](docs/backups.md)
+- [Tailscale](docs/tailscale.md)
+- [SSH keys](docs/ssh-keys.md)
+- [Managing servers](docs/dfs.md) — bootstrap, `dfs`, deploy
+- [Development](docs/development.md)
