@@ -9,7 +9,7 @@
 Dotfiles & setup scripts for Ubuntu 22.04+ / Debian 12+.
 
 ```bash
-git clone https://github.com/wyosa/.dotfiles-server.git ~/.dotfiles-server
+git clone https://github.com/wyosa/dotfiles-server.git ~/.dotfiles-server
 cd ~/.dotfiles-server && bash scripts/install.sh
 ```
 

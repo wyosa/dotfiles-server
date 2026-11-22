@@ -13,7 +13,7 @@ SRC_DIR="$DFS_ROOT/alerts"
 # Release tag and SHA-256 of each binary — the server never runs a binary
 # whose hash is not in this (signed) repository. `task release` writes it.
 RELEASE_FILE="$SRC_DIR/RELEASE"
-UPSTREAM_REPO=wyosa/.dotfiles-server
+UPSTREAM_REPO=wyosa/dotfiles-server
 BIN=/usr/local/bin/server-alerts
 CONF_DIR=/etc/server-alerts
 CONF="$CONF_DIR/config.env"

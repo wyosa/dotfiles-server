@@ -1,7 +1,7 @@
 #!/bin/bash
 # First run on a fresh server:
 #
-#   curl -fsSL https://raw.githubusercontent.com/wyosa/.dotfiles-server/main/scripts/bootstrap.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/wyosa/dotfiles-server/main/scripts/bootstrap.sh | bash
 #   curl -fsSL …/bootstrap.sh | bash -s -- --all --yes     # arguments go to install.sh
 #
 # Installs git if needed, clones the repository to ~/.dotfiles-server (or
@@ -23,7 +23,7 @@ main() {
    set -euo pipefail
    local home repo dir
    home=${HOME:-$(getent passwd "$(id -un)" | cut -d: -f6)}
-   repo=${DFS_REPO:-https://github.com/wyosa/.dotfiles-server.git}
+   repo=${DFS_REPO:-https://github.com/wyosa/dotfiles-server.git}
    dir=${DFS_DIR:-$home/.dotfiles-server}
 
    if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null; then

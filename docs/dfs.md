@@ -3,7 +3,7 @@
 ## New server
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wyosa/.dotfiles-server/main/scripts/bootstrap.sh | bash
+curl -fsSL https://raw.githubusercontent.com/wyosa/dotfiles-server/main/scripts/bootstrap.sh | bash
 curl -fsSL …/bootstrap.sh | bash -s -- --all --yes     # arguments go to install.sh
 ```
 
