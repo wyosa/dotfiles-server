@@ -17,8 +17,12 @@ key=${key/#\~/$HOME}
    echo "signing: $key not found — pass the public key: task signing KEY=~/.ssh/other.pub" >&2
    exit 1
 }
-email=$(git config user.email) || {
-   echo "signing: set git user.email first" >&2
+# The principal only names the key in .allowed_signers: the email if git
+# has one, else the user name (no spaces allowed).
+principal=$(git config user.email || true)
+[ -n "$principal" ] || principal=$(git config user.name | tr -s ' ' '-' || true)
+[ -n "$principal" ] || {
+   echo "signing: set git user.name or user.email first" >&2
    exit 1
 }
 
@@ -29,7 +33,7 @@ git config tag.gpgSign true
 # git log --show-signature / verify-commit work locally too
 git config gpg.ssh.allowedSignersFile "$ROOT/.allowed_signers"
 
-line="$email namespaces=\"git\" $(awk '{print $1, $2}' "$key")"
+line="$principal namespaces=\"git\" $(awk '{print $1, $2}' "$key")"
 touch .allowed_signers
 if grep -qxF "$line" .allowed_signers; then
    echo "✓ $key is already in .allowed_signers"
