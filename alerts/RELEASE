@@ -1,0 +1,3 @@
+# server-alerts binaries that scripts/services/alerts.sh installs: the GitHub
+# release tag and the SHA-256 of each asset ("sha256 <asset> <hex>").
+# Servers refuse any other binary. Written by `task release` — not by hand.

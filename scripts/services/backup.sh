@@ -74,7 +74,7 @@ render_config() {
    echo "# Managed by dotfiles-server (scripts/services/backup.sh)"
    for key in RESTIC_REPOSITORY RESTIC_PASSWORD BACKUP_PATHS BACKUP_TIME \
       BACKUP_KEEP_DAILY BACKUP_KEEP_WEEKLY BACKUP_KEEP_MONTHLY BACKUP_CHECK_SUBSET \
-      HC_BACKUP_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY B2_ACCOUNT_ID B2_ACCOUNT_KEY; do
+      BACKUP_APPEND_ONLY HC_BACKUP_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY B2_ACCOUNT_ID B2_ACCOUNT_KEY; do
       if [ -n "${!key:-}" ]; then
          printf '%s=%q\n' "$key" "${!key}"
       fi
@@ -264,6 +264,11 @@ apply() {
    BACKUP_KEEP_WEEKLY=${BACKUP_KEEP_WEEKLY:-$(current BACKUP_KEEP_WEEKLY | grep . || echo 4)}
    BACKUP_KEEP_MONTHLY=${BACKUP_KEEP_MONTHLY:-$(current BACKUP_KEEP_MONTHLY | grep . || echo 6)}
    BACKUP_CHECK_SUBSET=${BACKUP_CHECK_SUBSET:-$(current BACKUP_CHECK_SUBSET | grep . || echo 5%)}
+   # The server's credentials can delete snapshots — so can whoever takes
+   # over the server. An append-only repository (rest-server --append-only,
+   # a B2 key without deleteFiles, S3 Object Lock) keeps them; old snapshots
+   # are then removed from another machine (docs/backups.md).
+   ask_yn BACKUP_APPEND_ONLY "   Append-only repository (retention runs elsewhere)?" "$([ "$(current BACKUP_APPEND_ONLY)" = 1 ] && echo y || echo n)"
    # Dead man's switch: healthchecks.io alerts when a day passes without a
    # successful backup — even if the server itself is gone.
    ask HC_BACKUP_URL "   healthchecks.io ping URL for backups (Enter to skip)" "$(current HC_BACKUP_URL)"
@@ -300,7 +305,12 @@ apply() {
    fi
    install_units
    seed_stamp
-   echo "   ⏰ Daily at $BACKUP_TIME (±30m), keep ${BACKUP_KEEP_DAILY}d/${BACKUP_KEEP_WEEKLY}w/${BACKUP_KEEP_MONTHLY}m"
+   if [ "$BACKUP_APPEND_ONLY" = 1 ]; then
+      echo "   ⏰ Daily at $BACKUP_TIME (±30m), append-only: prune from another machine (docs/backups.md)"
+   else
+      echo "   ⏰ Daily at $BACKUP_TIME (±30m), keep ${BACKUP_KEEP_DAILY}d/${BACKUP_KEEP_WEEKLY}w/${BACKUP_KEEP_MONTHLY}m"
+      info "Anyone who takes over this server can delete the backups too — BACKUP_APPEND_ONLY=1 (docs/backups.md)"
+   fi
    echo "   🔎 Monthly check reads back $BACKUP_CHECK_SUBSET of the data (server-backup-verify.timer)"
    if [ -n "$HC_BACKUP_URL" ]; then
       echo "   💓 healthchecks.io is pinged after each run"
@@ -336,6 +346,12 @@ verify() {
       pass "$CONF (mode 600)"
    else
       fail "$CONF missing or not mode 600 (${mode:-missing})"
+   fi
+
+   if [ "$(current BACKUP_APPEND_ONLY)" = 1 ]; then
+      pass "append-only mode: this server never deletes snapshots (retention runs elsewhere)"
+   else
+      info "this server can delete its own snapshots (BACKUP_APPEND_ONLY=1, docs/backups.md)"
    fi
 
    if sudo "$WRAPPER" cat config >/dev/null 2>&1; then

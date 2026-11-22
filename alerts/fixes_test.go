@@ -69,9 +69,40 @@ func TestRestartPrecheck(t *testing.T) {
 	}
 }
 
-// 3: in groups, logs and closing messages are for admins.
+// 3: in a group with TG_ADMINS only the admins get answers at all.
+func TestGroupAdminsOnly(t *testing.T) {
+	d, f := newTestDaemon(t, &Config{ChatID: -100500, Admins: []int64{7}, ActionsAllowed: true})
+	ctx := context.Background()
+	for _, data := range []string{"v:svc", "v:svc/u:ssh.service/logs", "x", "a:rb"} {
+		f.reset()
+		d.handleUpdate(ctx, groupCallback(5, data, 99))
+		if a := f.calls("answerCallbackQuery"); len(a) != 1 || a[0]["show_alert"] != true || len(f.methods()) != 1 {
+			t.Errorf("non-admin %s: %v", data, f.methods())
+		}
+	}
+	f.reset()
+	for _, text := range []string{"/start", "/status", "/logs ssh", "/reboot"} {
+		d.handleUpdate(ctx, groupMsg(text, 99))
+	}
+	if m := f.methods(); len(m) != 0 {
+		t.Errorf("typed commands by a non-admin: %v", m)
+	}
+	f.reset()
+	d.handleUpdate(ctx, groupCallback(5, "v:svc", 7))
+	if len(f.calls("editMessageText")) != 1 {
+		t.Errorf("admin view: %v", f.methods())
+	}
+	f.reset()
+	d.handleUpdate(ctx, groupCallback(5, "x", 7))
+	if len(f.calls("deleteMessage")) != 1 {
+		t.Error("admin could not close")
+	}
+}
+
+// 3b: a group without TG_ADMINS may look, but logs and closing messages
+// need an admin.
 func TestGroupLogsAdminOnly(t *testing.T) {
-	d, f := newTestDaemon(t, &Config{ChatID: -100500, Admins: []int64{7}})
+	d, f := newTestDaemon(t, &Config{ChatID: -100500})
 	ctx := context.Background()
 	d.handleUpdate(ctx, groupCallback(5, "v:svc/u:ssh.service/logs", 99))
 	if a := f.calls("answerCallbackQuery"); len(a) != 1 || a[0]["show_alert"] != true || len(f.calls("editMessageText")) != 0 {
@@ -92,11 +123,6 @@ func TestGroupLogsAdminOnly(t *testing.T) {
 	d.handleUpdate(ctx, groupMsg("/logs ssh", 99))
 	if s := f.calls("sendMessage"); len(s) != 1 || !strings.Contains(s[0]["text"].(string), "Only admins") {
 		t.Errorf("typed /logs by non-admin: %v", s)
-	}
-	f.reset()
-	d.handleUpdate(ctx, groupCallback(5, "x", 7))
-	if len(f.calls("deleteMessage")) != 1 {
-		t.Error("admin could not close")
 	}
 }
 

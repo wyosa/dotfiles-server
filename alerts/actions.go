@@ -228,25 +228,15 @@ func (s *pendingStore) add(a action, userID int64, ret string, now time.Time) (s
 // take returns the pending action if userID requested it. A wrong user does
 // not consume it; a confirmed one stays as a tombstone until it expires.
 func (s *pendingStore) take(nonce string, userID int64, now time.Time) (pendingAction, takeStatus) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p, ok := s.items[nonce]
-	switch {
-	case !ok || now.After(p.expires):
-		delete(s.items, nonce)
-		return pendingAction{}, takeMissing
-	case p.used:
-		return p, takeUsed
-	case p.userID != userID:
-		return pendingAction{}, takeWrongUser
-	}
-	p.used = true
-	s.items[nonce] = p
-	return p, takeOK
+	return s.resolve(nonce, userID, now, true)
 }
 
 // cancel drops a confirmation (only for its requester).
 func (s *pendingStore) cancel(nonce string, userID int64, now time.Time) (pendingAction, takeStatus) {
+	return s.resolve(nonce, userID, now, false)
+}
+
+func (s *pendingStore) resolve(nonce string, userID int64, now time.Time, confirm bool) (pendingAction, takeStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.items[nonce]
@@ -259,7 +249,12 @@ func (s *pendingStore) cancel(nonce string, userID int64, now time.Time) (pendin
 	case p.userID != userID:
 		return pendingAction{}, takeWrongUser
 	}
-	delete(s.items, nonce)
+	if confirm {
+		p.used = true
+		s.items[nonce] = p
+	} else {
+		delete(s.items, nonce)
+	}
 	return p, takeOK
 }
 
@@ -280,8 +275,9 @@ func (d *daemon) checkAction(a action, userID int64, chatType string) string {
 // unitPropsFn is replaced in tests.
 var unitPropsFn = unitProps
 
-// precheck looks at the target before asking: a unit must be loaded and
-// allow manual starts. It returns an extra detail line, or a refusal.
+// precheck looks at the target before asking: a unit must be loaded, allow
+// manual starts and be an ordinary service. It returns an extra detail line,
+// or a refusal.
 func (d *daemon) precheck(ctx context.Context, a action) (detail, refusal string) {
 	if a.kind == actReboot {
 		return d.rebootWarnings(ctx), ""
@@ -289,7 +285,8 @@ func (d *daemon) precheck(ctx context.Context, a action) (detail, refusal string
 	if a.kind != actRestartUnit {
 		return "", ""
 	}
-	p, err := unitPropsFn(ctx, a.arg, "LoadState", "ActiveState", "RefuseManualStart")
+	p, err := unitPropsFn(ctx, a.arg, "LoadState", "ActiveState", "RefuseManualStart",
+		"DefaultDependencies", "SuccessAction", "FailureAction")
 	switch {
 	case err != nil:
 		return "", "▲ " + shortErr(err)
@@ -297,10 +294,21 @@ func (d *daemon) precheck(ctx context.Context, a action) (detail, refusal string
 		return "", "▲ No such service: " + a.arg
 	case p["RefuseManualStart"] == "yes":
 		return "", "⊘ " + a.arg + " can't be started by hand."
+	case systemLevelUnit(p):
+		return "", "⊘ " + a.arg + " is part of the system itself and can't be restarted from Telegram."
 	case !isRunningState(p["ActiveState"]):
 		return "will start it (not running now)", ""
 	}
 	return "", ""
+}
+
+// systemLevelUnit: early-boot and shutdown machinery (DefaultDependencies=no:
+// systemd-poweroff, emergency, modprobe@…) and units that power off or
+// reboot when they finish or fail. Starting one from Telegram could halt
+// the server or load a kernel module.
+func systemLevelUnit(p map[string]string) bool {
+	set := func(v string) bool { return v != "" && v != "none" }
+	return p["DefaultDependencies"] == "no" || set(p["SuccessAction"]) || set(p["FailureAction"])
 }
 
 // rebootWarnings: a backup or package installation in progress. The reboot

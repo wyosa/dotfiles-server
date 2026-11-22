@@ -88,7 +88,7 @@ func TestParseOOM(t *testing.T) {
 			t.Errorf("%s:\n got %+v", line, k)
 		}
 	}
-	k, ok := parseOOM(journalEntry{Ident: "systemd-oomd", Message: []byte(`"Killed /system.slice/worker.service due to memory pressure for /system.slice being 72.38% > 50.00% for > 20s with reclaim activity"`)})
+	k, ok := parseOOM(journalEntry{Unit: oomdUnit, Message: []byte(`"Killed /system.slice/worker.service due to memory pressure for /system.slice being 72.38% > 50.00% for > 20s with reclaim activity"`)})
 	if !ok || k.Name != "worker.service" {
 		t.Errorf("oomd: %+v %v", k, ok)
 	}

@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 SWAP_FILE=/swapfile
 SYSCTL_FILE=/etc/sysctl.d/99-dotfiles-server.conf
+HARDENING_FILE=/etc/sysctl.d/90-dotfiles-server-hardening.conf
 JOURNALD_FILE=/etc/systemd/journald.conf.d/99-dotfiles-server.conf
 CLOUD_INIT_FILE=/etc/cloud/cloud.cfg.d/99-dotfiles-server.cfg
 LOCALE=en_US.UTF-8
@@ -235,6 +236,57 @@ setup_timesync() {
    echo "   ✅ NTP enabled (systemd-timesyncd)"
 }
 
+# ── Kernel hardening ───────────────────────────────────────
+# Network: no ICMP redirects or source routing (route hijacking on shared
+# networks). Kernel: pointers, dmesg and other processes' memory (ptrace) out
+# of reach of ordinary users, no core dumps of setuid programs, no tricks
+# with files in world-writable directories. ip_forward, rp_filter and
+# accept_ra stay as they are: Docker, Tailscale and IPv6 clouds need them.
+write_hardening() {
+   cat <<'EOF'
+# Managed by dotfiles-server (scripts/system.sh)
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+net.ipv4.tcp_syncookies = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.yama.ptrace_scope = 1
+kernel.unprivileged_bpf_disabled = 1
+fs.suid_dumpable = 0
+fs.protected_symlinks = 1
+fs.protected_hardlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+EOF
+}
+
+setup_hardening() {
+   echo "🛡️  Kernel and network hardening (sysctl)"
+   if in_container; then
+      echo "   ⏭️  Container ($(systemd-detect-virt --container)) — the host's kernel settings apply"
+      return 0
+   fi
+   sudo install -d -m 755 /etc/sysctl.d
+   write_hardening | sudo tee "$HARDENING_FILE" >/dev/null
+   # A key this kernel lacks (no Yama, no IPv6) is not a reason to stop.
+   if ! sudo sysctl -q -p "$HARDENING_FILE" >/dev/null 2>&1; then
+      warn "Some settings are not supported by this kernel (sudo sysctl -p $HARDENING_FILE)"
+   fi
+   echo "   ✅ $HARDENING_FILE"
+}
+
 # ── Journald ───────────────────────────────────────────────
 setup_journald() {
    local max=${JOURNAL_MAX_USE:-500M}
@@ -282,6 +334,28 @@ setup_motd() {
    echo "   ✅ $MOTD_SCRIPT (preview: dfs motd)"
 }
 
+# Effective values, not just the file: a later sysctl.d file may override ours.
+verify_hardening() {
+   local key value now off=()
+   if in_container; then
+      return 0
+   fi
+   if [ ! -f "$HARDENING_FILE" ]; then
+      fail "kernel hardening is not configured ($HARDENING_FILE)"
+      return 0
+   fi
+   while IFS=' =' read -r key value; do
+      case "$key" in '' | \#*) continue ;; esac
+      now=$(sysctl -n "$key" 2>/dev/null) || continue
+      [ "$now" = "$value" ] || off+=("$key=$now")
+   done < <(write_hardening)
+   if [ ${#off[@]} -eq 0 ]; then
+      pass "kernel hardening is in effect ($HARDENING_FILE)"
+   else
+      fail "kernel hardening overridden: ${off[*]} (sudo sysctl --system)"
+   fi
+}
+
 apply() {
    echo "⚙️  System configuration..."
    echo ""
@@ -294,6 +368,8 @@ apply() {
    setup_locale
    echo ""
    setup_timesync
+   echo ""
+   setup_hardening
    echo ""
    setup_journald
    echo ""
@@ -335,6 +411,8 @@ verify() {
    else
       fail "no NTP time sync is active"
    fi
+
+   verify_hardening
 
    if [ -f "$JOURNALD_FILE" ]; then
       pass "journald limit: $(awk -F= '/^SystemMaxUse=/{print $2}' "$JOURNALD_FILE") ($(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]?B?' | head -1) used)"

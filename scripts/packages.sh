@@ -42,23 +42,20 @@ PACKAGES=(
    xz-utils
    # asks for the hostname before reboot/shutdown over SSH
    molly-guard
-   # build
-   build-essential
 )
 
 MOLLY_RC=/etc/molly-guard/rc
 
-# Task is distributed through its official APT repository.
-install_task() {
-   local setup
-   command -v task >/dev/null && return 0
-   setup=$(mktemp)
-   curl -fsSL https://dl.cloudsmith.io/public/task/task/setup.deb.sh -o "$setup"
-   sudo bash "$setup"
-   rm -f "$setup"
-   # shellcheck disable=SC2034  # read by apt_install (common.sh)
-   DFS_APT_UPDATED=1 # the setup script has just run apt-get update
-   apt_install task
+# Earlier versions installed Go Task by running Cloudsmith's setup script as
+# root. A third-party APT repository may ship any package (openssh-server
+# included), and servers don't need Task: drop the repository, keep the binary.
+remove_task_repository() {
+   local file
+   while IFS= read -r file; do
+      sudo rm -f "$file"
+      echo "   🗑️  Removed the Go Task APT repository ($file)"
+   done < <(grep -lsF 'dl.cloudsmith.io/public/task/task' /etc/apt/sources.list.d/*)
+   sudo rm -f /usr/share/keyrings/task-task-archive-keyring.gpg
 }
 
 # By default molly-guard only asks when the terminal belongs to sshd, so
@@ -76,7 +73,7 @@ apply() {
    echo "📥 Installing ${#PACKAGES[@]} packages (only missing ones)..."
    apt_install "${PACKAGES[@]}"
    configure_molly_guard
-   install_task
+   remove_task_repository
 }
 
 verify() {
@@ -96,10 +93,8 @@ verify() {
       fail "molly-guard: ALWAYS_QUERY_HOSTNAME is not enabled in $MOLLY_RC"
    fi
 
-   if task --version >/dev/null 2>&1 && task --help 2>&1 | grep -q 'Taskfile'; then
-      pass "$(task --version)"
-   else
-      fail "Go Task is missing or another program is installed as task"
+   if grep -qsF 'dl.cloudsmith.io/public/task/task' /etc/apt/sources.list.d/*; then
+      fail "the Go Task APT repository is still configured (re-run: bash scripts/packages.sh)"
    fi
 
    check_summary

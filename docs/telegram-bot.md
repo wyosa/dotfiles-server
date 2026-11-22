@@ -6,10 +6,20 @@ Alerts, charts and a control panel for the server, in one chat.
 bash scripts/services/alerts.sh
 ```
 
-The script asks for a bot token (@BotFather → `/newbot`), finds your chat id
-after you message the bot, builds the bot (`alerts/`, Go, standard library
-only) and runs it as `server-alerts.service` — started at boot, restarted if it
-crashes. Then send `/start`.
+The script asks for a bot token (@BotFather → `/newbot`), shows a one-time
+code to send to the bot (`/start 123456`) and takes the chat id from the chat
+that sent it — not from whoever wrote to a new bot first. It installs the bot
+and runs it as `server-alerts.service`, sandboxed — started at boot,
+restarted if it crashes. Then send `/start`.
+
+The binary comes from this repository's GitHub release pinned in
+`alerts/RELEASE`: it is downloaded and installed only when its SHA-256 matches
+the one in the repository, so servers need no Go toolchain. Building from
+source instead (forks, development): `ALERTS_BUILD=1`. Publishing a release:
+[development.md](development.md#releases).
+
+Turn on two-step verification in Telegram (Settings → Privacy → Two-Step
+Verification): whoever controls your Telegram account controls the panel.
 
 ## Panel
 
@@ -41,8 +51,16 @@ message with a countdown. Alerts stay until `✕ Dismiss`.
 | `/reboot` | reboot |
 
 Actions always ask for confirmation; a reboot warns when a backup or an
-update is running. In a private chat only you can run them,
-in a group only the users in `TG_ADMINS`; `ALLOW_ACTIONS=0` turns them off.
+update is running. In a private chat only you can run them; in a group with
+`TG_ADMINS` the bot answers only those users (everyone else is ignored), and
+without it everybody sees the views but nobody can run actions.
+`ALLOW_ACTIONS=0` turns them off.
+
+`/restart` refuses units that belong to the system itself
+(`DefaultDependencies=no`, or a `SuccessAction`/`FailureAction` such as
+`systemd-poweroff.service`): from Telegram you restart services, not power
+off the machine or load kernel modules. The bot leaves any other group it is
+added to.
 
 ## Alerts
 
@@ -90,7 +108,7 @@ the service after editing.
 | `ALERT_DISK_PERCENT` | `90` | disk threshold, `0` = off |
 | `ALERT_OOM` | `1` | alert on out-of-memory kills |
 | `ALLOW_ACTIONS` | `1` | reboot, restarts, updates, backups |
-| `TG_ADMINS` |  | group chats: user ids allowed to run actions |
+| `TG_ADMINS` |  | group chats: the only user ids the bot answers and lets run actions |
 | `TG_COMMANDS` | `1` | answer commands (one server per bot) |
 | `MESSAGE_TTL` | `2m` | lifetime of bot replies, `0` = keep |
 | `ALERT_TTL` | `0` | lifetime of alerts, `0` = keep |
@@ -98,6 +116,7 @@ the service after editing.
 | `ALERT_BACKUP_AGE` | `26h` | alert when the last successful backup is older, `0` = off |
 | `ALERT_DOTFILES_UPDATES` | `1` | alert on new dotfiles-server commits |
 | `DFS_REPO` |  | dotfiles-server checkout, written by `alerts.sh` |
+| `TG_API_URL` |  | self-hosted Bot API server; `https://` (plain `http://` only on localhost) |
 
 Use one bot per server: alerts don't name the server, and Telegram lets only
 one process answer a bot's commands.

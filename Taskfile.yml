@@ -72,6 +72,19 @@ tasks:
             echo "✓ {{.ITEM}}"
           '
 
+  release:
+    desc: 'Publish the Telegram bot and pin its SHA-256 in alerts/RELEASE: task release VERSION=v1.2.3'
+    interactive: true
+    requires:
+      vars: [VERSION]
+    cmds:
+      - bash scripts/release.sh "{{.VERSION}}"
+
+  signing:
+    desc: 'Sign commits with your SSH key; servers then accept only signed updates: task signing [KEY=~/.ssh/id_ed25519.pub]'
+    cmds:
+      - bash scripts/signing.sh {{if .KEY}}"{{.KEY}}"{{end}}
+
   hooks:
     desc: Use the repository git hooks (pre-commit lint)
     cmds:

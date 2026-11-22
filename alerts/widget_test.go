@@ -161,3 +161,16 @@ func TestPreviewHTML(t *testing.T) {
 		t.Error("unknown theme accepted")
 	}
 }
+
+// dequantize is what widget.html does with a quantized series.
+func dequantize(s string) []float64 {
+	out := make([]float64, len(s))
+	for i := 0; i < len(s); i++ {
+		if j := strings.IndexByte(payloadAlphabet, s[i]); j >= 0 {
+			out[i] = float64(j) / 63
+		} else {
+			out[i] = math.NaN()
+		}
+	}
+	return out
+}

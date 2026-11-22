@@ -22,5 +22,10 @@ bash scripts/ssh-key.sh --list
 - GitHub host keys are pinned from `api.github.com/meta`
 - after you add the key, `ssh -T` checks it
 
+On a server prefer **deploy keys** (repository → Settings → Deploy keys,
+write access off): if the server is taken over, an account key opens every
+repository you can push to, a deploy key only one, read-only. Keys without a
+passphrase are as safe as the server's disk.
+
 The kind of service comes from the name (`gitea-work` → Gitea) or the host.
 Self-hosted Gitea and Tangled knots usually listen on port 2222.

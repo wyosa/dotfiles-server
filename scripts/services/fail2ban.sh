@@ -30,22 +30,37 @@ apply() {
    ports=$(printf '%s\n' "$ports" | paste -sd, -)
    sudo install -d -m 755 /etc/fail2ban/jail.d
 
-   # Never ban localhost or the Tailscale network (admin access); add your
-   # own addresses with F2B_IGNOREIP="203.0.113.7 198.51.100.0/24".
-   ignore="127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48${F2B_IGNOREIP:+ $F2B_IGNOREIP}"
+   # Never ban localhost or, once Tailscale is installed, the tailnet (admin
+   # access; scripts/services/tailscale.sh re-runs this step). Without
+   # Tailscale 100.64.0.0/10 is just carrier-grade NAT — no reason to trust
+   # it. Own addresses: F2B_IGNOREIP="203.0.113.7 198.51.100.0/24".
+   ignore="127.0.0.1/8 ::1"
+   if command -v tailscale >/dev/null; then
+      ignore+=" 100.64.0.0/10 fd7a:115c:a1e0::/48"
+   fi
+   if [[ ! "${F2B_IGNOREIP:-}" =~ ^[0-9A-Fa-f:./[:space:]]*$ ]]; then
+      err "Invalid F2B_IGNOREIP: $F2B_IGNOREIP (addresses or CIDRs, space-separated)"
+      return 1
+   fi
+   ignore+="${F2B_IGNOREIP:+ $F2B_IGNOREIP}"
 
+   # aggressive: also counts probes that never try a password (key-only
+   # servers see mostly those). bantime.increment: every repeat ban of an
+   # address doubles, up to 4 weeks (fail2ban remembers bans in its database).
    sudo tee "$JAIL_FILE" >/dev/null <<EOF
 [sshd]
 enabled  = true
 port     = $ports
-filter   = sshd
+filter   = sshd[mode=aggressive]
 findtime = 10m
 maxretry = 3
 backend  = systemd
 bantime  = 24h
+bantime.increment = true
+bantime.maxtime   = 4w
 ignoreip = $ignore
 EOF
-   echo "   📄 $JAIL_FILE — SSH ($ports): 3 attempts → 24h ban"
+   echo "   📄 $JAIL_FILE — SSH ($ports): 3 attempts → 24h ban, doubling for repeat offenders"
    echo "   🤝 never banned: $ignore"
 
    sudo fail2ban-client -t >/dev/null

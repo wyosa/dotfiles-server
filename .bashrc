@@ -32,6 +32,9 @@ fi
 export HISTSIZE=10000
 export HISTFILESIZE=20000
 export HISTCONTROL=ignoreboth:erasedups
+# Secrets passed on the command line (TG_BOT_TOKEN=… bash …) stay out of
+# ~/.bash_history; so does any command typed with a leading space.
+export HISTIGNORE='*TOKEN=*:*PASSWORD=*:*PASSWD=*:*SECRET*=*:*AUTHKEY=*:*_KEY=*'
 export HISTTIMEFORMAT='%F %T  '
 shopt -s histappend
 shopt -s cmdhist

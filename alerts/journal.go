@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os/exec"
 	"regexp"
@@ -30,9 +31,11 @@ type journalWatch struct {
 
 // journalEntry is one line of `journalctl -o json`. MESSAGE is a string, or
 // an array of bytes when it isn't valid UTF-8.
+// _SYSTEMD_UNIT is a trusted field (journald sets it); SYSLOG_IDENTIFIER is
+// whatever the sender claims.
 type journalEntry struct {
 	Message json.RawMessage `json:"MESSAGE"`
-	Ident   string          `json:"SYSLOG_IDENTIFIER"`
+	Unit    string          `json:"_SYSTEMD_UNIT"`
 	Cursor  string          `json:"__CURSOR"`
 }
 
@@ -101,7 +104,11 @@ func (d *daemon) followJournal(ctx context.Context, w journalWatch) error {
 		save()
 	}()
 
-	cmd := exec.CommandContext(ctx, "journalctl", journalArgs(w.filters, cursor)...)
+	// Its own context: whatever ends the read loop also stops journalctl,
+	// so Wait can't block on a `journalctl -f` that is still running.
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, "journalctl", journalArgs(w.filters, cursor)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -111,13 +118,12 @@ func (d *daemon) followJournal(ctx context.Context, w journalWatch) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	lastSave := time.Now()
-	for sc.Scan() {
+	skipped := 0
+	err = readLines(stdout, maxJournalLine, func(line []byte) {
 		var e journalEntry
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			continue
+		if json.Unmarshal(line, &e) != nil {
+			return
 		}
 		if e.Cursor != "" {
 			cursor = e.Cursor
@@ -126,7 +132,17 @@ func (d *daemon) followJournal(ctx context.Context, w journalWatch) error {
 			save()
 			lastSave = time.Now()
 		}
+	}, func() {
+		// Anyone may log through the journal socket: an oversized entry is
+		// skipped, it must not stop the watcher.
+		if skipped++; skipped == 1 {
+			log.Printf("%s watcher: skipped a journal entry over %d bytes", w.name, maxJournalLine)
+		}
+	})
+	if err != nil {
+		log.Printf("%s watcher: read: %v", w.name, err)
 	}
+	cancel()
 	err = cmd.Wait()
 	msg := strings.TrimSpace(stderr.String())
 	if strings.Contains(strings.ToLower(msg), "cursor") {
@@ -137,6 +153,43 @@ func (d *daemon) followJournal(ctx context.Context, w journalWatch) error {
 		return fmt.Errorf("journalctl exited: %v: %s", err, msg)
 	}
 	return fmt.Errorf("journalctl exited: %v", err)
+}
+
+// maxJournalLine bounds one `journalctl -o json` line.
+const maxJournalLine = 1 << 20
+
+// readLines calls line for every line of r (without the newline) and skip
+// for every line longer than maxLine, which is dropped whole. It returns at
+// EOF (nil) or on a read error. line must not keep the slice.
+func readLines(r io.Reader, maxLine int, line func([]byte), skip func()) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var buf []byte
+	tooLong := false
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(bytes.TrimSuffix(chunk, []byte("\n"))) > maxLine {
+				tooLong, buf = true, buf[:0]
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue // the line goes on
+		}
+		if tooLong {
+			skip()
+		} else if b := bytes.TrimSuffix(buf, []byte("\n")); len(b) > 0 {
+			line(b)
+		}
+		buf, tooLong = buf[:0], false
+		switch {
+		case err == io.EOF:
+			return nil
+		case err != nil:
+			return err
+		}
+	}
 }
 
 // sendOrQueue posts an alert now, or queues it for the monitor to retry.
@@ -168,11 +221,16 @@ func (l sshLogin) message() string {
 	return alert("→", "New SSH login", l.User+" from "+l.IP+" · "+l.Method)
 }
 
+// sshLoginFilters: _UID=0 keeps only sshd itself, not `logger -t sshd
+// "Accepted …"` from a user. Same-field matches are ORed, different fields
+// ANDed.
+var sshLoginFilters = []string{"SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session", "_UID=0"}
+
 // watchSSH reports successful SSH logins.
 func (d *daemon) watchSSH(ctx context.Context) {
 	d.watchJournal(ctx, journalWatch{
 		name:    "ssh login",
-		filters: []string{"-t", "sshd", "-t", "sshd-session"},
+		filters: sshLoginFilters,
 		cursor:  func(st *botState) *string { return &st.JournalCursor },
 		handle: func(e journalEntry) bool {
 			login, ok := parseAccepted(e.text())

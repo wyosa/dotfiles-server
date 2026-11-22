@@ -37,6 +37,15 @@ removes it.
 Installed by the `packages` step: fzf, ripgrep (`rg`), fd (`fd`), bat (`bat`),
 btop, duf, ncdu, htop, jq, tree.
 
+## History
+
+Shared across sessions and written after every command. Commands with
+secrets (`TOKEN=`, `PASSWORD=`, `SECRET…=`, `AUTHKEY=`, `…_KEY=`) and any
+command typed with a leading space are not saved.
+
+Without the `docker` group ([docker.md](docker.md#docker-group)) `docker`,
+`dc`, `dps`, `dimg` and `dlog` run through `sudo`.
+
 ## Prompt
 
 ```

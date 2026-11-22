@@ -54,7 +54,7 @@ func newTestClient(t *testing.T, f *fakeAPI) (*Telegram, *[]time.Duration) {
 func TestSendMessage(t *testing.T) {
 	f := &fakeAPI{handler: func(int, string) (int, string) { return 200, `{"ok":true,"result":{}}` }}
 	tg, _ := newTestClient(t, f)
-	if err := tg.SendMessage(context.Background(), -100123, "<b>hi</b>"); err != nil {
+	if err := sendText(tg, -100123, "<b>hi</b>"); err != nil {
 		t.Fatal(err)
 	}
 	if f.paths[0] != "/bot"+testToken+"/sendMessage" {
@@ -74,7 +74,7 @@ func TestSendMessageRetries5xx(t *testing.T) {
 		return 200, `{"ok":true,"result":{}}`
 	}}
 	tg, waits := newTestClient(t, f)
-	if err := tg.SendMessage(context.Background(), 1, "x"); err != nil {
+	if err := sendText(tg, 1, "x"); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.requests) != 3 || len(*waits) != 2 || (*waits)[0] != time.Second || (*waits)[1] != 2*time.Second {
@@ -90,7 +90,7 @@ func TestSendMessage429(t *testing.T) {
 		return 200, `{"ok":true,"result":{}}`
 	}}
 	tg, waits := newTestClient(t, f)
-	if err := tg.SendMessage(context.Background(), 1, "x"); err != nil {
+	if err := sendText(tg, 1, "x"); err != nil {
 		t.Fatal(err)
 	}
 	if len(*waits) != 1 || (*waits)[0] != 7*time.Second {
@@ -101,7 +101,7 @@ func TestSendMessage429(t *testing.T) {
 func TestSendMessageGivesUp(t *testing.T) {
 	f := &fakeAPI{handler: func(int, string) (int, string) { return 500, `{"ok":false,"error_code":500,"description":"Internal"}` }}
 	tg, _ := newTestClient(t, f)
-	err := tg.SendMessage(context.Background(), 1, "x")
+	err := sendText(tg, 1, "x")
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Code != 500 {
 		t.Fatalf("err = %v", err)
@@ -116,7 +116,7 @@ func TestSendMessageNoRetryOn4xx(t *testing.T) {
 		return 400, `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`
 	}}
 	tg, _ := newTestClient(t, f)
-	err := tg.SendMessage(context.Background(), 1, "x")
+	err := sendText(tg, 1, "x")
 	if err == nil || !strings.Contains(err.Error(), "chat not found") || len(f.requests) != 1 {
 		t.Errorf("err=%v requests=%d", err, len(f.requests))
 	}
@@ -130,7 +130,7 @@ func TestSendMessagePlainFallback(t *testing.T) {
 		return 200, `{"ok":true,"result":{}}`
 	}}
 	tg, _ := newTestClient(t, f)
-	if err := tg.SendMessage(context.Background(), 1, "<b>disk &lt;90%</b"); err != nil {
+	if err := sendText(tg, 1, "<b>disk &lt;90%</b"); err != nil {
 		t.Fatal(err)
 	}
 	p := f.requests[1]
@@ -145,7 +145,7 @@ func TestErrorsDoNotLeakToken(t *testing.T) {
 	srv.Close() // connection refused
 	tg := newTelegram(&Config{APIURL: url, Token: testToken})
 	tg.wait = func(context.Context, time.Duration) error { return nil }
-	err := tg.SendMessage(context.Background(), 1, "x")
+	err := sendText(tg, 1, "x")
 	if err == nil || strings.Contains(err.Error(), "SECRET") {
 		t.Errorf("err = %v", err)
 	}
@@ -213,4 +213,10 @@ func TestTruncateMessage(t *testing.T) {
 	if i := strings.LastIndex(trimmed, "&"); i > strings.LastIndex(trimmed, ";") {
 		t.Errorf("cut inside an entity: %q", trimmed[len(trimmed)-20:])
 	}
+}
+
+// sendText sends a plain message without a keyboard.
+func sendText(tg *Telegram, chatID int64, text string) error {
+	_, err := tg.Send(context.Background(), chatID, text, nil)
+	return err
 }

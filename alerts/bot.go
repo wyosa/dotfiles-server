@@ -17,8 +17,15 @@ const (
 	maxHandlers   = 4 // updates handled concurrently
 )
 
-// allowed_updates is sticky on Telegram's side; `chats` sends the same list.
-var allowedUpdates = []string{"message", "edited_message", "channel_post", "callback_query", "widget_query", "my_chat_member"}
+// allowedUpdates: what the daemon handles. Telegram remembers the last list
+// (also the one `chats` sends) until the next getUpdates changes it.
+var allowedUpdates = []string{"message", "callback_query", "widget_query", "my_chat_member"}
+
+// chatsUpdates: `chats` also looks at edits and channel posts to find chats.
+var chatsUpdates = []string{"message", "edited_message", "channel_post", "callback_query", "my_chat_member"}
+
+// maxForeignLogged bounds the chats whose ignored messages are logged (once each).
+const maxForeignLogged = 256
 
 var botCommands = []BotCommand{
 	{Command: "start", Description: "Open the control panel"},
@@ -142,7 +149,48 @@ func (d *daemon) handleUpdate(ctx context.Context, u Update) {
 		d.handleCallback(ctx, u.CallbackQuery)
 	case u.WidgetQuery != nil:
 		d.handleWidgetQuery(ctx, u.WidgetQuery)
+	case u.MyChatMember != nil:
+		d.handleMembership(ctx, u.MyChatMember)
 	}
+}
+
+// logForeign logs an ignored update from another chat once per chat, so
+// strangers can't flood the journal.
+func (d *daemon) logForeign(chatID int64, format string, args ...interface{}) {
+	d.foreignMu.Lock()
+	if d.foreign == nil {
+		d.foreign = map[int64]bool{}
+	}
+	seen, full := d.foreign[chatID], len(d.foreign) >= maxForeignLogged
+	if !seen && !full {
+		d.foreign[chatID] = true
+	}
+	d.foreignMu.Unlock()
+	if !seen && !full {
+		log.Printf(format, args...)
+	}
+}
+
+// handleMembership leaves every group or channel the bot is added to other
+// than the configured chat.
+func (d *daemon) handleMembership(ctx context.Context, m *ChatMemberUpdated) {
+	if m.Chat.ID == d.cfg.ChatID || m.Chat.Type == "private" {
+		return
+	}
+	if s := m.NewChatMember.Status; s != "member" && s != "administrator" {
+		return
+	}
+	log.Printf("leaving %s %d (%s): not the configured chat", m.Chat.Type, m.Chat.ID, m.Chat.displayName())
+	if err := d.ui.LeaveChat(ctx, m.Chat.ID); err != nil {
+		log.Printf("leaveChat %d: %v", m.Chat.ID, err)
+	}
+}
+
+// mayUse: in a group with TG_ADMINS only those admins get any answer.
+// Without TG_ADMINS the group may look (actions need an admin anyway); the
+// private chat belongs to its owner.
+func (d *daemon) mayUse(chat Chat, userID int64) bool {
+	return chat.Type == "private" || len(d.cfg.Admins) == 0 || d.cfg.isAdmin(userID, chat.Type)
 }
 
 // knownCommands are the commands the bot answers; anything else is ignored.
@@ -157,11 +205,18 @@ var knownCommands = map[string]bool{
 // Unknown commands and commands for other bots are left alone.
 func (d *daemon) handleMessage(ctx context.Context, m *Message, backlog bool) {
 	if m.Chat.ID != d.cfg.ChatID {
-		log.Printf("ignoring message from chat %d (%s %s)", m.Chat.ID, m.Chat.Type, m.Chat.displayName())
+		d.logForeign(m.Chat.ID, "ignoring messages from chat %d (%s %s)", m.Chat.ID, m.Chat.Type, m.Chat.displayName())
 		return
 	}
 	cmd, target, args := parseCommand(m.Text)
 	if !knownCommands[cmd] || (target != "" && !strings.EqualFold(target, d.botUser)) {
+		return
+	}
+	var userID int64
+	if m.From != nil {
+		userID = m.From.ID
+	}
+	if !d.mayUse(m.Chat, userID) {
 		return
 	}
 	// Only the backlog fetched right after a start is filtered by age, so a
@@ -169,10 +224,6 @@ func (d *daemon) handleMessage(ctx context.Context, m *Message, backlog bool) {
 	if backlog && m.Date > 0 && time.Since(time.Unix(m.Date, 0)) > commandMaxAge {
 		log.Printf("ignoring stale command %s", cmd)
 		return
-	}
-	var userID int64
-	if m.From != nil {
-		userID = m.From.ID
 	}
 	// Keep the chat clean. Works in private chats; in groups only for admins.
 	_ = d.ui.DeleteMessage(ctx, m.Chat.ID, m.MessageID)
@@ -184,13 +235,6 @@ func (d *daemon) handleMessage(ctx context.Context, m *Message, backlog bool) {
 		return ""
 	}
 	usage := func(text string) { d.sendNotice(ctx, m.Chat, text) }
-	unitArg := func() string {
-		unit := arg(0)
-		if unit != "" && !strings.Contains(unit, ".") {
-			unit += ".service"
-		}
-		return unit
-	}
 	switch cmd {
 	case "/start", "/menu":
 		d.openPanel(ctx, viewer{chat: m.Chat, user: userID})
@@ -209,7 +253,7 @@ func (d *daemon) handleMessage(ctx context.Context, m *Message, backlog bool) {
 	case "/reboot":
 		d.typedAction(ctx, m.Chat, userID, action{kind: actReboot})
 	case "/logs":
-		unit := unitArg()
+		unit := serviceName(arg(0))
 		switch {
 		case unit == "":
 			usage("Usage: <code>/logs nginx [lines]</code>")
@@ -247,8 +291,16 @@ func commandPath(cmd, arg string) string {
 
 func (d *daemon) handleCallback(ctx context.Context, cq *CallbackQuery) {
 	if cq.Message == nil || cq.Message.Chat.ID != d.cfg.ChatID {
-		log.Printf("ignoring button from user %d outside the configured chat", cq.From.ID)
+		chatID := cq.From.ID // inline-mode buttons have no message
+		if cq.Message != nil {
+			chatID = cq.Message.Chat.ID
+		}
+		d.logForeign(chatID, "ignoring buttons from user %d outside the configured chat", cq.From.ID)
 		d.answer(ctx, cq, "Not allowed", true)
+		return
+	}
+	if !d.mayUse(cq.Message.Chat, cq.From.ID) {
+		d.answer(ctx, cq, "⊘ Only admins of this server can use the bot here.", true)
 		return
 	}
 	kind, arg, _ := strings.Cut(cq.Data, ":")
@@ -292,9 +344,9 @@ func parseCommand(text string) (cmd, target string, args []string) {
 }
 
 // serviceName turns "nginx" into "nginx.service"; other unit types stay as
-// given (and are refused by the restart action).
+// given (and are refused by the restart action), "" stays "".
 func serviceName(s string) string {
-	if !strings.Contains(s, ".") {
+	if s != "" && !strings.Contains(s, ".") {
 		return s + ".service"
 	}
 	return s

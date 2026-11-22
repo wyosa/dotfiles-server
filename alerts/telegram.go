@@ -114,7 +114,12 @@ type Message struct {
 }
 
 type ChatMemberUpdated struct {
-	Chat Chat `json:"chat"`
+	Chat          Chat       `json:"chat"`
+	NewChatMember ChatMember `json:"new_chat_member"`
+}
+
+type ChatMember struct {
+	Status string `json:"status"` // member, administrator, left, kicked…
 }
 
 type CallbackQuery struct {
@@ -302,11 +307,6 @@ func (t *Telegram) Send(ctx context.Context, chatID int64, text string, kb *Inli
 	return m, err
 }
 
-func (t *Telegram) SendMessage(ctx context.Context, chatID int64, text string) error {
-	_, err := t.Send(ctx, chatID, text, nil)
-	return err
-}
-
 // errNotModified: the edit would not change the message.
 var errNotModified = errors.New("message is not modified")
 
@@ -397,10 +397,29 @@ func (t *Telegram) GetUpdates(ctx context.Context, offset int64, timeout int, al
 	return updates, nil
 }
 
+func (t *Telegram) LeaveChat(ctx context.Context, chatID int64) error {
+	return t.call(ctx, "leaveChat", map[string]interface{}{"chat_id": chatID}, nil)
+}
+
 func (t *Telegram) SetMyCommands(ctx context.Context, cmds []BotCommand) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	return t.call(ctx, "setMyCommands", map[string]interface{}{"commands": cmds}, nil)
+}
+
+// updatesWithText keeps the messages (also edited ones and channel posts)
+// whose text contains code: the chat that sent a one-time setup code.
+func updatesWithText(updates []Update, code string) []Update {
+	var out []Update
+	for _, u := range updates {
+		for _, m := range []*Message{u.Message, u.EditedMessage, u.ChannelPost} {
+			if m != nil && strings.Contains(m.Text, code) {
+				out = append(out, Update{Message: m})
+				break
+			}
+		}
+	}
+	return out
 }
 
 // uniqueChats lists the chats seen in updates, in order of appearance.

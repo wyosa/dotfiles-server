@@ -23,7 +23,12 @@ aptr() { sudo apt remove "$@"; }
 apts() { apt search "$@"; }
 
 # ── Docker ─────────────────────────────────────────────────
-# no sudo here — docker.sh adds your user to the docker group
+# Without the docker group (root without a password; DOCKER_GROUP=1 in
+# scripts/services/docker.sh adds it) docker goes through sudo. The aliases
+# below start with "docker", so they get sudo too.
+if [ "$EUID" -ne 0 ] && command -v docker >/dev/null && ! id -nG | grep -qw docker; then
+   alias docker='sudo docker'
+fi
 alias dc='docker compose'
 alias dps='docker ps --format "table {{.ID}}\t{{.Names}}\t{{.Status}}\t{{.Ports}}"'
 alias dimg='docker images'
@@ -50,7 +55,7 @@ alias du='du -h'
 alias free='free -h'
 alias ports='sudo ss -tlnp'
 alias myip='hostname -I'
-alias myipext='curl -s ifconfig.me && echo'
+alias myipext='curl -fsS https://ifconfig.me && echo'
 alias aliases='echo "── Aliases ──" && alias'
 alias path='echo -e ${PATH//:/\\n}'
 mkcd() { mkdir -p "$1" && cd "$1" || return; }

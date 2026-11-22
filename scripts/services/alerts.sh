@@ -4,11 +4,16 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
-# Telegram alerts bot (Go source: alerts/). Configure it separately:
+# Telegram alerts bot (Go source: alerts/, binary from the release pinned in
+# alerts/RELEASE). Configure it separately:
 #   bash scripts/services/alerts.sh          (asks for bot token and chat id)
-#   TG_BOT_TOKEN=... TG_CHAT_ID=... bash scripts/services/alerts.sh --yes
+#   bash scripts/services/alerts.sh --yes    (TG_BOT_TOKEN, TG_CHAT_ID in server.env)
 
 SRC_DIR="$DFS_ROOT/alerts"
+# Release tag and SHA-256 of each binary — the server never runs a binary
+# whose hash is not in this (signed) repository. `task release` writes it.
+RELEASE_FILE="$SRC_DIR/RELEASE"
+UPSTREAM_REPO=wyosa/.dotfiles-server
 BIN=/usr/local/bin/server-alerts
 CONF_DIR=/etc/server-alerts
 CONF="$CONF_DIR/config.env"
@@ -26,21 +31,87 @@ current() {
 # Token-only bot calls; never read the root-only config.
 bot() { TG_BOT_TOKEN="$token" "$BIN" "$@" -config /dev/null; }
 
+# Building on the server needs a Go toolchain there: only on request
+# (ALERTS_BUILD=1), for forks and development.
 build_binary() {
    local out version
-   # ps for /top, journalctl for /logs — minimal images may lack procps.
-   apt_install procps
    if ! command -v go >/dev/null; then
       info "Go is not installed — installing golang-go to build the bot"
       apt_install golang-go
    fi
    version=$(go env GOVERSION 2>/dev/null || go version | awk '{print $3}')
-   echo "   🔨 Building server-alerts with $version..."
+   echo "   🔨 Building server-alerts with $version (ALERTS_BUILD=1)..."
    out=$(mktemp -d)
    (cd "$SRC_DIR" && CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
       go build -trimpath -ldflags='-s -w' -o "$out/server-alerts" .)
    sudo install -m 755 "$out/server-alerts" "$BIN"
    rm -rf "$out"
+}
+
+release_version() { awk '$1 == "version" {print $2}' "$RELEASE_FILE" 2>/dev/null; }
+release_asset() { echo "server-alerts-linux-$(dpkg --print-architecture)"; }
+release_sum() { awk -v a="$(release_asset)" '$1 == "sha256" && $2 == a {print $3}' "$RELEASE_FILE" 2>/dev/null; }
+
+# owner/repo of the origin remote on GitHub (a fork publishes its own
+# releases), else upstream. The hash check makes the source irrelevant.
+release_repo() {
+   local url
+   url=$(git -C "$DFS_ROOT" remote get-url origin 2>/dev/null || true)
+   url=${url%.git}
+   if [[ "$url" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
+      echo "${BASH_REMATCH[1]}"
+   else
+      echo "$UPSTREAM_REPO"
+   fi
+}
+
+installed_is_release() {
+   local sum
+   sum=$(release_sum)
+   [ -n "$sum" ] && [ -x "$BIN" ] && echo "$sum  $BIN" | sha256sum -c --quiet >/dev/null 2>&1
+}
+
+# The binary from the GitHub release pinned in alerts/RELEASE, checked
+# against its SHA-256 before it is installed.
+install_release() {
+   local version asset sum url tmp
+   version=$(release_version)
+   asset=$(release_asset)
+   sum=$(release_sum)
+   if [ -z "$version" ] || [ -z "$sum" ]; then
+      err "alerts/RELEASE has no $asset — publish one (task release) or build here: ALERTS_BUILD=1"
+      return 1
+   fi
+   if installed_is_release; then
+      echo "   ✅ server-alerts $version is installed"
+      return 0
+   fi
+   apt_install curl ca-certificates
+   url="https://github.com/$(release_repo)/releases/download/$version/$asset"
+   echo "   📥 server-alerts $version ($asset)"
+   tmp=$(mktemp -d)
+   if ! curl -fsSL --retry 3 -o "$tmp/$asset" "$url"; then
+      rm -rf "$tmp"
+      err "Download failed: $url"
+      return 1
+   fi
+   if ! echo "$sum  $tmp/$asset" | sha256sum -c --quiet >/dev/null 2>&1; then
+      rm -rf "$tmp"
+      err "$asset: SHA-256 differs from alerts/RELEASE — not installed"
+      return 1
+   fi
+   sudo install -m 755 "$tmp/$asset" "$BIN"
+   rm -rf "$tmp"
+}
+
+install_binary() {
+   # ps for /top, journalctl for /logs — minimal images may lack procps.
+   apt_install procps
+   if [ "${ALERTS_BUILD:-0}" = 1 ]; then
+      build_binary
+   else
+      install_release
+   fi
 }
 
 ask_token() {
@@ -73,7 +144,7 @@ ask_token() {
 }
 
 ask_chat() {
-   local saved chats default=""
+   local saved chats code default=""
    saved=$(current TG_CHAT_ID)
    chat=${TG_CHAT_ID:-}
    if [ -z "$chat" ] && [ -n "$saved" ]; then
@@ -85,22 +156,30 @@ ask_chat() {
          err "TG_CHAT_ID is required in non-interactive mode"
          return 1
       fi
-      echo "   Send any message to $bot_name (or add it to a group and write there), then press Enter."
-      read -r || true
-      # A running daemon polls the same bot (getUpdates → 409), stop it first;
-      # the EXIT trap starts it again if this step fails or is interrupted.
+      # A running daemon would take the code message itself (and getUpdates
+      # → 409): stop it first; the EXIT trap starts it again if this step
+      # fails or is interrupted.
       if systemctl is-active --quiet server-alerts; then
          BOT_STOPPED=1
          sudo systemctl stop server-alerts
       fi
-      if chats=$(bot chats 2>&1) && [ -n "$chats" ]; then
-         echo "   Chats that wrote to the bot:"
+      # A one-time code: only a chat that sends it is offered, not whoever
+      # happened to message a new bot first.
+      code=$(($(od -An -N4 -tu4 /dev/urandom | tr -d ' ') % 900000 + 100000))
+      echo "   Send this to $bot_name in a private chat:"
+      echo ""
+      echo "      /start $code"
+      echo ""
+      echo "   For a group: add $bot_name and send there: /start${bot_name} $code"
+      read -rp "   Then press Enter… " _ || true
+      if chats=$(bot chats -code "$code" 2>&1) && [ -n "$chats" ]; then
+         echo "   Chats that sent the code:"
          printf '%s\n' "$chats" | awk -F'\t' '{printf "      %s  (%s: %s)\n", $1, $2, $3}'
          default=$(printf '%s\n' "$chats" | head -n 1 | cut -f1)
       elif [ -n "$chats" ]; then
          warn "$chats"
       else
-         warn "No messages yet — enter the chat id manually (e.g. from @userinfobot)"
+         warn "No chat sent the code — enter the chat id manually (e.g. from @userinfobot)"
       fi
       read -rp "   Chat ID${default:+ [$default]}: " chat || chat=""
       chat=${chat:-$default}
@@ -198,7 +277,7 @@ fail2ban_actions() {
 apply() {
    local token chat bot_name
    echo "🔔 Telegram alerts"
-   build_binary
+   install_binary
 
    ask_token
    ask_chat
@@ -209,12 +288,14 @@ apply() {
    ask_yn TG_COMMANDS "   Answer bot commands (/status, /bans…) from this server? (one server per bot)" "$([ "$(current TG_COMMANDS)" = 0 ] && echo n || echo y)"
    if [ "$TG_COMMANDS" = 1 ]; then
       ask_yn ALLOW_ACTIONS "   Allow actions from Telegram (reboot, restart services/containers, updates, backups)?" "$([ "$(current ALLOW_ACTIONS)" = 0 ] && echo n || echo y)"
-      # In a private chat the chat owner is the admin; groups need explicit user ids.
-      if [ "$ALLOW_ACTIONS" = 1 ] && [ "${chat#-}" != "$chat" ]; then
-         ask TG_ADMINS "   Group chat: user ids allowed to run actions (comma-separated)" "$(current TG_ADMINS)"
-      fi
    else
       ALLOW_ACTIONS=0
+   fi
+   # In a private chat the chat owner is the admin. In a group TG_ADMINS are
+   # the only members the bot answers (and who may run actions); without it
+   # every member sees the status views and nobody can run actions.
+   if [ "$TG_COMMANDS" = 1 ] && [ "${chat#-}" != "$chat" ]; then
+      ask TG_ADMINS "   Group chat: user ids the bot answers (comma-separated)" "$(current TG_ADMINS)"
    fi
    TG_ADMINS=${TG_ADMINS-$(current TG_ADMINS)}
    # Bot replies vanish after MESSAGE_TTL (0 = keep); alerts stay unless ALERT_TTL is set.
@@ -277,10 +358,14 @@ verify() {
       return 0
    fi
 
-   if [ -x "$BIN" ]; then
-      pass "$("$BIN" version 2>/dev/null || echo server-alerts) installed"
-   else
+   if [ ! -x "$BIN" ]; then
       fail "$BIN is missing"
+   elif installed_is_release; then
+      pass "server-alerts $(release_version) — SHA-256 matches alerts/RELEASE"
+   elif [ "${ALERTS_BUILD:-0}" = 1 ]; then
+      info "server-alerts $("$BIN" version 2>/dev/null) was built from source (ALERTS_BUILD=1)"
+   else
+      fail "$BIN is not the release pinned in alerts/RELEASE (re-run: bash scripts/services/alerts.sh)"
    fi
 
    mode=$(sudo stat -c '%a' "$CONF" 2>/dev/null || true)

@@ -1,7 +1,8 @@
 #!/bin/bash
 # dfs — dotfiles-server on this server (linked to ~/.local/bin/dfs).
 #
-#   dfs update [--yes]     git pull, then re-apply the steps whose files changed
+#   dfs update [--yes]     git pull (signed commits only, see docs/dfs.md), then
+#                          re-apply the steps whose files changed
 #   dfs check [STEPS]      verify everything, or some steps: dfs check docker,ssh
 #   dfs install [ARGS]     scripts/install.sh with ARGS (no ARGS: the menu)
 #   dfs status             server status
@@ -23,7 +24,7 @@ comma_list() {
 }
 
 usage() {
-   sed -n '2,10s/^# \{0,1\}//p' "$self"
+   sed -n '2,11s/^# \{0,1\}//p' "$self"
 }
 
 # step_for FILE — the install step that applies FILE (nothing for docs etc.).
@@ -37,8 +38,9 @@ step_for() {
       scripts/services/firewall.sh) echo firewall ;;
       scripts/services/fail2ban.sh) echo fail2ban ;;
       scripts/services/unattended-upgrades.sh | scripts/bin/server-auto-reboot) echo upgrades ;;
-      alerts/*_test.go) ;;
-      scripts/services/alerts.sh | alerts/*) echo alerts ;;
+      # The bot comes from the release pinned in alerts/RELEASE; source
+      # changes reach servers with the next release.
+      scripts/services/alerts.sh | alerts/RELEASE | alerts/server-alerts.service) echo alerts ;;
       scripts/services/tailscale.sh) echo tailscale ;;
       scripts/services/backup.sh | scripts/bin/server-backup | scripts/hooks/*) echo backup ;;
    esac
@@ -55,6 +57,33 @@ installed() {
       backup) [ -f /etc/systemd/system/server-backup.service ] ;;
       *) return 0 ;;
    esac
+}
+
+# Commits pulled by "dfs update" end up running as root, so a stolen GitHub
+# account would mean root on every server. When the repository has
+# .allowed_signers (ssh-keygen format, see docs/dfs.md), every new commit must
+# carry a valid SSH signature by one of those keys — read from the commit we
+# already trust, so a new commit can't vouch for itself.
+verify_commits() {
+   local old=$1 new=$2 signers commit bad=0
+   signers=$(mktemp)
+   if ! git show "$old:.allowed_signers" >"$signers" 2>/dev/null || [ ! -s "$signers" ]; then
+      rm -f "$signers"
+      warn "Commits are not signature-checked: no .allowed_signers in the repository (docs/dfs.md)"
+      return 0
+   fi
+   while IFS= read -r commit; do
+      if ! git -c gpg.ssh.allowedSignersFile="$signers" verify-commit "$commit" >/dev/null 2>&1; then
+         err "$(git --no-pager log -1 --format='%h %s' "$commit") — no valid signature"
+         bad=1
+      fi
+   done < <(git rev-list "$old..$new")
+   rm -f "$signers"
+   if [ "$bad" = 1 ]; then
+      err "Not updating: unsigned commits or a key that is not in .allowed_signers"
+      return 1
+   fi
+   ok "Signatures verified ($(git rev-list --count "$old..$new") commits)"
 }
 
 cmd_update() {
@@ -78,13 +107,19 @@ cmd_update() {
       exit 1
    }
    old=$(git rev-parse HEAD)
-   echo "📥 git pull ($branch)"
-   git pull --ff-only --quiet
-   new=$(git rev-parse HEAD)
+   echo "📥 git fetch ($branch)"
+   git fetch --quiet
+   new=$(git rev-parse '@{upstream}')
    if [ "$old" = "$new" ]; then
       ok "Already up to date"
       return 0
    fi
+   if ! git merge-base --is-ancestor "$old" "$new"; then
+      err "$branch has local commits or the remote history was rewritten — not updating"
+      exit 1
+   fi
+   verify_commits "$old" "$new" || exit 1
+   git merge --ff-only --quiet "$new"
    echo ""
    git --no-pager log --oneline --no-decorate "$old..$new" | sed 's/^/   /'
    echo ""

@@ -8,7 +8,8 @@ curl -fsSL …/bootstrap.sh | bash -s -- --all --yes     # arguments go to insta
 ```
 
 Installs git, clones to `~/.dotfiles-server` (or pulls), starts
-`install.sh`.
+`install.sh`. Piping a script into bash trusts this repository as it is
+today; read it first if that matters (`curl … -o bootstrap.sh`).
 
 ## dfs
 
@@ -16,7 +17,7 @@ On the server (`~/.local/bin/dfs`, linked by the dotfiles step):
 
 | | |
 |---|---|
-| `dfs update` | `git pull`, show the new commits, re-apply only the steps whose files changed and that are set up here |
+| `dfs update` | fetch, [check signatures](#signed-updates), show the new commits, fast-forward, re-apply only the steps whose files changed and that are set up here |
 | `dfs update --yes` | the same without questions |
 | `dfs check [steps]` | verify everything, or `dfs check docker,ssh` |
 | `dfs install [args]` | `install.sh` (no args: the menu) |
@@ -25,6 +26,23 @@ On the server (`~/.local/bin/dfs`, linked by the dotfiles step):
 | `cd "$(dfs root)"` | to the repository |
 
 The [bot](telegram-bot.md) alerts when the repository has new commits.
+
+## Signed updates
+
+What `dfs update` pulls runs as root. Without signatures a stolen GitHub
+account means root on every server. On your machine, once:
+
+```bash
+task signing        # this repo signs commits and tags with ~/.ssh/id_ed25519.pub
+git add .allowed_signers && git commit -m "Trust my signing key" && git push
+```
+
+From then on `dfs update` refuses to update when any new commit lacks a valid
+SSH signature by a key in `.allowed_signers` — the file as it is in the
+commit the server already has, so a new commit can't add its own key (a
+signed commit can add or replace keys). Without `.allowed_signers` it warns
+and updates. Merges made in GitHub's web UI are signed by GitHub, not by
+you: merge locally instead.
 
 ## From your machine
 

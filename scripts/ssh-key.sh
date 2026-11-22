@@ -407,6 +407,14 @@ main() {
    fi
 
    show_key "$key.pub" "$host" "$page"
+   case "$kind" in
+      github | gitlab | gitea)
+         # A key on a server is as safe as the server: if it is taken over,
+         # an account key opens every repository you can push to.
+         warn "On a server prefer a deploy key: one repository, read-only —"
+         echo "   repository → Settings → Deploy keys (\"Allow write access\" off)."
+         ;;
+   esac
 
    if [ -n "$page" ]; then
       test_service "$alias" "$host" "$kind"

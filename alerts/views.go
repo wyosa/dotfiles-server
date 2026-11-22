@@ -36,11 +36,6 @@ var (
 	containerIDRe   = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
 )
 
-// head is the view title: "◉ <b>Status</b>".
-func (d *daemon) head(symbol, name string) string {
-	return title(symbol, name)
-}
-
 func updated() string {
 	return "<i>updated " + time.Now().Format("15:04") + "</i>"
 }
@@ -113,7 +108,7 @@ func (d *daemon) viewMenu(ctx context.Context, r viewReq) view {
 // ── Status and graphs ──────────────────────────────────────
 
 func (d *daemon) viewStatus(ctx context.Context, r viewReq) view {
-	text := d.head("◉", "Status") + "\n\n" + renderStatus(collectStatus(ctx), htmlFmt, d.cfg.DiskPercent) + "\n" + updated()
+	text := title("◉", "Status") + "\n\n" + renderStatus(collectStatus(ctx), htmlFmt, d.cfg.DiskPercent) + "\n" + updated()
 	return view{text: text, rows: [][]InlineButton{{button("∿ Graphs", "v:stats")}}}
 }
 
@@ -183,7 +178,7 @@ func procTable(rows []procRow) []string {
 }
 
 func (d *daemon) viewTop(ctx context.Context, r viewReq) view {
-	parts := []string{d.head("≡", "Top"), ""}
+	parts := []string{title("≡", "Top"), ""}
 	for _, t := range []struct{ title, sort string }{{"by cpu", "-%cpu"}, {"by memory", "-rss"}} {
 		out, err := runCmd(ctx, "ps", "-eo", "pid,comm,%cpu,%mem,rss", "--sort="+t.sort, "--no-headers")
 		if err != nil {
@@ -242,7 +237,7 @@ func shortStatus(s string) string {
 }
 
 func (d *daemon) viewDocker(ctx context.Context, r viewReq) view {
-	head := d.head("⊞", "Docker")
+	head := title("⊞", "Docker")
 	if !hasCommand("docker") {
 		return view{text: head + "\n\nDocker is not installed."}
 	}
@@ -275,12 +270,12 @@ func (d *daemon) viewDocker(ctx context.Context, r viewReq) view {
 func (d *daemon) viewContainer(ctx context.Context, r viewReq) view {
 	id := r.param(1)
 	if !containerIDRe.MatchString(id) {
-		return view{text: d.head("⊞", "Container") + "\n\n▲ Invalid container id"}
+		return view{text: title("⊞", "Container") + "\n\n▲ Invalid container id"}
 	}
 	out, err := runCmd(ctx, "docker", "inspect", "--format",
 		"{{.Name}}\t{{.Config.Image}}\t{{.State.Status}}\t{{.State.StartedAt}}\t{{.RestartCount}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}", id)
 	if err != nil {
-		return view{text: d.head("⊞", "Container") + "\n\n▲ " + esc(shortErr(err))}
+		return view{text: title("⊞", "Container") + "\n\n▲ " + esc(shortErr(err))}
 	}
 	f := strings.Split(strings.TrimSpace(out), "\t")
 	for len(f) < 6 {
@@ -295,7 +290,7 @@ func (d *daemon) viewContainer(ctx context.Context, r viewReq) view {
 		kv = append(kv, fmt.Sprintf("%-8s %s", "up", formatDuration(time.Since(t))))
 	}
 	kv = append(kv, fmt.Sprintf("%-8s %s", "restarts", f[4]))
-	lines := []string{d.head("⊞", name), "", pre(kv)}
+	lines := []string{title("⊞", name), "", pre(kv)}
 	if r.logs {
 		if logs, err := runCmdCombined(ctx, "docker", "logs", "--tail", "5", id); err == nil && strings.TrimSpace(logs) != "" {
 			lines = append(lines, "<b>last lines</b>", "<pre>"+esc(tailToFit(strings.TrimSpace(logs), 1500))+"</pre>")
@@ -317,7 +312,7 @@ func (d *daemon) viewContainer(ctx context.Context, r viewReq) view {
 
 func (d *daemon) viewContainerLogs(ctx context.Context, r viewReq) view {
 	id := r.param(1)
-	head := d.head("▤", "Logs")
+	head := title("▤", "Logs")
 	if !containerIDRe.MatchString(id) {
 		return view{text: head + "\n\n▲ Invalid container id"}
 	}
@@ -360,7 +355,7 @@ func unitMark(state string) string {
 func shortUnit(u string) string { return strings.TrimSuffix(u, ".service") }
 
 func (d *daemon) viewServices(ctx context.Context, r viewReq) view {
-	lines := []string{d.head("◈", "Services"), ""}
+	lines := []string{title("◈", "Services"), ""}
 	var rows, units []string
 	failed, ferr := failedUnits(ctx)
 	switch {
@@ -408,9 +403,9 @@ func (d *daemon) viewServices(ctx context.Context, r viewReq) view {
 func (d *daemon) viewUnit(ctx context.Context, r viewReq) view {
 	unit := r.param(1)
 	if !validUnit(unit) {
-		return view{text: d.head("◈", "Service") + "\n\n▲ Invalid unit name"}
+		return view{text: title("◈", "Service") + "\n\n▲ Invalid unit name"}
 	}
-	head := d.head("◈", unit)
+	head := title("◈", unit)
 	p, err := unitProps(ctx, unit, "Description", "LoadState", "ActiveState", "SubState", "ActiveEnterTimestamp", "NRestarts", "MemoryCurrent")
 	if err != nil {
 		return view{text: head + "\n\n▲ " + esc(shortErr(err))}
@@ -456,9 +451,9 @@ func (d *daemon) viewUnit(ctx context.Context, r viewReq) view {
 func (d *daemon) viewUnitLogs(ctx context.Context, r viewReq) view {
 	unit := r.param(1)
 	if !validUnit(unit) {
-		return view{text: d.head("▤", "Logs") + "\n\n▲ Invalid unit name"}
+		return view{text: title("▤", "Logs") + "\n\n▲ Invalid unit name"}
 	}
-	head := d.head("▤", unit)
+	head := title("▤", unit)
 	lines := defaultLogLines
 	if n, err := strconv.Atoi(r.param(2)); err == nil && n > 0 {
 		if n > maxLogLines {
@@ -499,7 +494,7 @@ func parseAptUpgradable(out string) []aptUpgrade {
 }
 
 func (d *daemon) viewUpdates(ctx context.Context, r viewReq) view {
-	head := d.head("↓", "Updates")
+	head := title("↓", "Updates")
 	out, err := runCmdTimeout(ctx, time.Minute, "apt", "list", "--upgradable")
 	if err != nil {
 		return view{text: head + "\n\n▲ " + esc(shortErr(err))}
@@ -569,7 +564,7 @@ func lastSnapshots(data []byte, n int) ([]snapshot, error) {
 }
 
 func (d *daemon) viewBackup(ctx context.Context, r viewReq) view {
-	head := d.head("⊡", "Backup")
+	head := title("⊡", "Backup")
 	if !fileExists(backupBin) {
 		return view{text: head + "\n\nBackups are not configured."}
 	}
@@ -625,7 +620,7 @@ func (d *daemon) viewBackup(ctx context.Context, r viewReq) view {
 // ── Bans ───────────────────────────────────────────────────
 
 func (d *daemon) viewBans(ctx context.Context, r viewReq) view {
-	head := d.head("⊘", "Bans")
+	head := title("⊘", "Bans")
 	info, present, err := fail2banStatus(ctx)
 	switch {
 	case !present:
@@ -678,7 +673,7 @@ var helpLines = [][2]string{
 }
 
 func (d *daemon) viewHelp(ctx context.Context, r viewReq) view {
-	lines := []string{d.head("?", "Help"), "", "Tap the buttons, or type a command:", ""}
+	lines := []string{title("?", "Help"), "", "Tap the buttons, or type a command:", ""}
 	for _, h := range helpLines {
 		lines = append(lines, esc(h[0])+" — "+esc(h[1]))
 	}

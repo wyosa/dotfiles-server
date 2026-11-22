@@ -17,7 +17,9 @@ DUMPS=/var/backups/server-backup
 # it gets old, the login summary shows it.
 STAMP_DIR=/var/lib/server-backup
 STAMP="$STAMP_DIR/last-success"
-LOCK=/run/lock/server-backup.lock
+# /run, not the world-writable /run/lock: there any user could create the
+# file first and keep backups from starting.
+LOCK=/run/server-backup.lock
 
 if [ ! -r "$CONF" ]; then
    echo "server-backup: cannot read $CONF (run as root)" >&2
@@ -92,10 +94,15 @@ run_backup() {
    elif [ "$rc" != 0 ]; then
       return "$rc"
    fi
-   restic forget --tag server-backup --prune \
-      --keep-daily "${BACKUP_KEEP_DAILY:-7}" \
-      --keep-weekly "${BACKUP_KEEP_WEEKLY:-4}" \
-      --keep-monthly "${BACKUP_KEEP_MONTHLY:-6}"
+   # Append-only repositories (BACKUP_APPEND_ONLY=1) refuse deletes: the
+   # retention runs from another machine, so a compromised server can't wipe
+   # its own backups.
+   if [ "${BACKUP_APPEND_ONLY:-0}" != 1 ]; then
+      restic forget --tag server-backup --prune \
+         --keep-daily "${BACKUP_KEEP_DAILY:-7}" \
+         --keep-weekly "${BACKUP_KEEP_WEEKLY:-4}" \
+         --keep-monthly "${BACKUP_KEEP_MONTHLY:-6}"
+   fi
 
    if [ -n "$HOOKS_FAILED" ]; then
       echo "server-backup: files are saved, but hooks failed: $HOOKS_FAILED" >&2

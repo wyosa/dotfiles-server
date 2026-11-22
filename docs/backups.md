@@ -35,13 +35,34 @@ or missing data shows up before you need it.
 Runs never overlap: the timer, the bot's "Run now" and the monthly check
 wait for each other.
 
+## Append-only repository
+
+The server's credentials can delete snapshots — so can whoever takes over
+the server, and ransomware usually does. With `BACKUP_APPEND_ONLY=1` the
+server only adds snapshots and never runs `forget --prune`; old snapshots are
+removed from another, trusted machine. The repository must enforce it:
+
+| | |
+|---|---|
+| REST server | `rest-server --append-only` (lock files may still be removed) |
+| Backblaze B2 | an application key without `deleteFiles` for the server, a full key for pruning |
+| S3 | a bucket with Object Lock / versioning; the server's key without `s3:DeleteObject` |
+
+Retention, from the trusted machine (full-access credentials):
+
+```bash
+restic -r <repository> forget --tag server-backup --prune \
+  --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+```
+
 ## Databases in Docker
 
 Copying the files of a running database gives a broken copy. Before each
 backup, `/etc/restic/hooks.d/10-docker-databases` dumps every running
 container that has `pg_dumpall`, `mysqldump`/`mariadb-dump` or `mongodump`
 inside, with the credentials from its own environment (`POSTGRES_USER`,
-`MARIADB_ROOT_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME`…), into
+`MARIADB_ROOT_PASSWORD`, `MONGO_INITDB_ROOT_USERNAME`…; passwords stay out
+of `ps`, except with mongodump older than the MongoDB 4.4 tools), into
 `/var/backups/server-backup/docker/` — always backed up, mode 700.
 
 - skip a container: label `dotfiles-server.backup=false`
@@ -82,5 +103,5 @@ journalctl -u server-backup                         # logs
 `/etc/restic/env` (root, 600) — written by `backup.sh`; or preset in
 `server.env`: `RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, `BACKUP_PATHS`,
 `BACKUP_TIME`, `BACKUP_KEEP_DAILY` / `WEEKLY` / `MONTHLY`,
-`BACKUP_CHECK_SUBSET`, `HC_BACKUP_URL`, `DOCKER_DB_DUMPS`, plus `AWS_*` or
-`B2_*` keys for cloud storage.
+`BACKUP_CHECK_SUBSET`, `BACKUP_APPEND_ONLY`, `HC_BACKUP_URL`,
+`DOCKER_DB_DUMPS`, plus `AWS_*` or `B2_*` keys for cloud storage.

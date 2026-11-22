@@ -13,7 +13,7 @@ import (
 )
 
 func TestGitArgv(t *testing.T) {
-	base := []string{"git", "-c", "safe.directory=/home/me/r", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", "-C", "/home/me/r", "ls-remote", "origin"}
+	base := []string{"git", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", "-C", "/home/me/r", "ls-remote", "origin"}
 	if got := gitArgv("/home/me/r", "me", 1000, 0, "ls-remote", "origin"); !reflect.DeepEqual(got, append([]string{"runuser", "-u", "me", "--"}, base...)) {
 		t.Errorf("root, user repo: %q", got)
 	}

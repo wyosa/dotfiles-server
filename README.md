@@ -31,13 +31,13 @@ see [`server.env.example`](server.env.example).
 | | |
 |---|---|
 | `dotfiles` | bash, git, tmux, aliases |
-| `packages` | base tools, molly-guard, Go Task |
-| `system` | timezone, hostname, swap, locale, NTP, journald limit |
-| `docker` | Docker Engine + Compose |
-| `ssh` | key auth, optionally keys only, validated config |
+| `packages` | base tools, molly-guard |
+| `system` | timezone, hostname, swap, locale, NTP, journald limit, kernel hardening |
+| `docker` | Docker Engine + Compose, ports on 127.0.0.1 |
+| `ssh` | keys only when safe, root only with a key, validated config |
 | `firewall` | UFW, rate-limited SSH |
-| `fail2ban` | 3 failed logins → 24 h ban |
-| `upgrades` | daily security updates |
+| `fail2ban` | 3 failed logins → 24 h ban, doubling for repeat offenders |
+| `upgrades` | daily security updates (Docker, Tailscale too), service restarts |
 | `alerts` | Telegram bot — [docs/telegram-bot.md](docs/telegram-bot.md) |
 | `backup` | restic backups — [docs/backups.md](docs/backups.md) |
 | `tailscale` | VPN, optionally SSH only via the tailnet |

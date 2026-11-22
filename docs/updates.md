@@ -6,8 +6,19 @@ bash scripts/services/unattended-upgrades.sh
 
 unattended-upgrades installs security updates daily, with the distribution's
 own origins (Debian-Security / Ubuntu security); the package cache is
-cleaned weekly. The [bot](telegram-bot.md) reports every run and when a reboot is
-needed; so does the [login summary](system.md#login-summary).
+cleaned weekly.
+
+- **Docker and Tailscale** come from their own repositories, which the
+  distribution's list doesn't cover — a runc escape would never be patched.
+  `UPGRADES_EXTRA_REPOS=1` (default) adds them
+  (`/etc/apt/apt.conf.d/51dotfiles-server-origins`); containers keep running
+  through a Docker upgrade thanks to live-restore.
+- **needrestart** restarts services that still run replaced libraries: after
+  an OpenSSL or libc update sshd, nginx & co. would otherwise keep the old,
+  vulnerable code until a reboot. Docker is left alone (its default list).
+
+The [bot](telegram-bot.md) reports every run and when a reboot is needed; so
+does the [login summary](system.md#login-summary).
 
 ## Automatic reboot
 

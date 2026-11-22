@@ -9,14 +9,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 KEYRING=/usr/share/keyrings/tailscale-archive-keyring.gpg
 SOURCES=/etc/apt/sources.list.d/tailscale.list
+# "Tailscale Inc. (Package repository signing key)"
+TAILSCALE_KEY_FPR=2596A99EAAB33821893C0A79458CA832957F5868
 TS_UDP_PORT=41641
+F2B_JAIL=/etc/fail2ban/jail.d/99-dotfiles-server.local
 
+# The repository line is written here, not downloaded: a fetched .list file
+# could point apt anywhere.
 install_tailscale() {
-   local base="https://pkgs.tailscale.com/stable/$OS_ID/$OS_CODENAME"
+   local repo="https://pkgs.tailscale.com/stable/$OS_ID"
    pkg_installed tailscale && return 0
-   apt_install curl ca-certificates
-   curl -fsSL "$base.noarmor.gpg" | sudo tee "$KEYRING" >/dev/null
-   curl -fsSL "$base.tailscale-keyring.list" | sudo tee "$SOURCES" >/dev/null
+   apt_repo_key "$repo/$OS_CODENAME.noarmor.gpg" "$KEYRING" "$TAILSCALE_KEY_FPR"
+   echo "deb [signed-by=$KEYRING] $repo $OS_CODENAME main" | sudo tee "$SOURCES" >/dev/null
    apt_update --force
    apt_install tailscale
 }
@@ -109,6 +113,13 @@ apply() {
    install_tailscale
    sudo systemctl enable --now tailscaled
    login
+
+   # fail2ban trusts the tailnet only once Tailscale is installed.
+   if [ -f "$F2B_JAIL" ] && ! grep -q '100.64.0.0/10' "$F2B_JAIL"; then
+      echo "   🚫 fail2ban: never ban the tailnet"
+      bash "$SCRIPT_DIR/fail2ban.sh" --yes >/dev/null ||
+         warn "fail2ban was not updated — run: bash scripts/services/fail2ban.sh"
+   fi
 
    # Direct (non-relayed) connections are faster with this UDP port open.
    if ufw_active; then

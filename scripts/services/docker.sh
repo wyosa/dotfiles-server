@@ -10,13 +10,12 @@ PRUNE_SERVICE=/etc/systemd/system/docker-prune.service
 PRUNE_TIMER=/etc/systemd/system/docker-prune.timer
 # daemon.json publishes ports on 127.0.0.1 (configure_daemon)
 LOCAL_PORTS_JQ='.ip == "127.0.0.1"'
+# https://docs.docker.com/engine/install/ubuntu/ — "Docker Release (CE deb)"
+DOCKER_KEY_FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 
 setup_repository() {
    local repo="https://download.docker.com/linux/$OS_ID"
-   apt_install ca-certificates curl
-   sudo install -m 0755 -d /etc/apt/keyrings
-   sudo curl -fsSL "$repo/gpg" -o /etc/apt/keyrings/docker.asc
-   sudo chmod a+r /etc/apt/keyrings/docker.asc
+   apt_repo_key "$repo/gpg" /etc/apt/keyrings/docker.asc "$DOCKER_KEY_FPR"
    sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
 Types: deb
 URIs: $repo
@@ -27,15 +26,15 @@ EOF
    apt_update --force
 }
 
-# Running containers with ports published on all addresses, as
-# "name port,port". Docker writes its own iptables rules, so these ports
-# are open even when UFW denies them.
+# Running containers with ports published on any non-loopback address
+# (0.0.0.0, [::] or a public IP), as "name port,port". Docker writes its own
+# iptables rules, so these ports are open even when UFW denies them.
 public_ports() {
    sudo docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' '
       {
          n = split($2, p, ", "); out = ""
          for (i = 1; i <= n; i++) {
-            if (p[i] !~ /^(0\.0\.0\.0|\[::\]|::):[0-9]/) continue
+            if (p[i] !~ /->/ || p[i] ~ /^(127\.|\[::1\]:|::1:)/) continue
             port = p[i]; sub(/->.*/, "", port); sub(/.*:/, "", port)
             if (!seen[$1 ":" port]++) out = out (out ? "," : "") port
          }
@@ -44,8 +43,10 @@ public_ports() {
 }
 
 # daemon.json: log rotation (json-file logs grow without limit by default),
-# live-restore (containers keep running while dockerd restarts or upgrades)
-# and, optionally, 127.0.0.1 as the default address for published ports.
+# live-restore (containers keep running while dockerd restarts or upgrades),
+# no-new-privileges (setuid binaries in a container can't raise privileges;
+# one container opts out with security_opt: [no-new-privileges=false]) and,
+# optionally, 127.0.0.1 as the default address for published ports.
 # Settings already in the file win; other keys are kept.
 configure_daemon() {
    local current new swarm version default=y public running backup local_jq
@@ -87,6 +88,7 @@ configure_daemon() {
          .[\"log-opts\"] = ({\"max-size\": \"10m\", \"max-file\": \"3\"} + (.[\"log-opts\"] // {}))
        else . end)
       | (if \$swarm != \"active\" and (has(\"live-restore\") | not) then .[\"live-restore\"] = true else . end)
+      | (if has(\"no-new-privileges\") then . else .[\"no-new-privileges\"] = true end)
       | (if \$local == \"1\" then $local_jq else
            (if .ip == \"127.0.0.1\" then del(.ip) else . end)
            | (if .[\"default-network-opts\"].bridge[\"com.docker.network.bridge.host_binding_ipv4\"]? == \"127.0.0.1\" then
@@ -213,11 +215,27 @@ apply() {
    fi
 
    sudo systemctl enable --now docker
-   if [ "$DOCKER_USER" != root ]; then
-      sudo usermod -aG docker "$DOCKER_USER"
-   fi
+   setup_group
    configure_daemon
    setup_prune
+}
+
+in_docker_group() { id -nG "$DOCKER_USER" 2>/dev/null | grep -qw docker; }
+
+# The docker group is root without a password: anything running as this
+# user (a compromised app, an npm postinstall script) can mount / into a
+# container. Off by default — the shell aliases fall back to sudo docker.
+setup_group() {
+   [ "$DOCKER_USER" != root ] || return 0
+   echo ""
+   ask_yn DOCKER_GROUP "   Add $DOCKER_USER to the docker group (docker without sudo = root without a password)?" n
+   if [ "$DOCKER_GROUP" = 1 ]; then
+      sudo usermod -aG docker "$DOCKER_USER"
+      warn "$DOCKER_USER can run docker without sudo — that is root access without a password"
+   elif in_docker_group; then
+      sudo gpasswd -d "$DOCKER_USER" docker >/dev/null
+      echo "   🔒 $DOCKER_USER removed from the docker group — use sudo docker (aliases do it for you)"
+   fi
 }
 
 verify() {
@@ -247,18 +265,10 @@ verify() {
       fail "Docker Compose plugin not found"
    fi
 
-   # --check stays offline: no image pulls.
-   if [ "$DFS_MODE" = check ]; then
-      if sudo docker info >/dev/null 2>&1; then
-         pass "docker daemon responds"
-      else
-         fail "docker daemon does not respond"
-      fi
-   elif sudo docker run --rm hello-world &>/dev/null; then
-      pass "hello-world container ran successfully"
-      sudo docker rmi hello-world &>/dev/null || true
+   if sudo docker info >/dev/null 2>&1; then
+      pass "docker daemon responds"
    else
-      fail "hello-world container failed to run"
+      fail "docker daemon does not respond"
    fi
 
    # Effective settings, wherever they come from.
@@ -291,18 +301,22 @@ verify() {
    if [ -n "$public" ]; then
       info "public container ports, not filtered by UFW: $(printf '%s' "$public" | paste -sd';' - | sed 's/;/; /g')"
    fi
+   if sudo jq -e '.["no-new-privileges"] == true' "$DAEMON_JSON" >/dev/null 2>&1; then
+      pass "no-new-privileges: setuid binaries in containers can't raise privileges"
+   else
+      info "no-new-privileges is off in $DAEMON_JSON"
+   fi
    if systemctl is-active --quiet docker-prune.timer; then
       pass "weekly cleanup: docker-prune.timer"
    else
       info "no weekly image cleanup (DOCKER_PRUNE=1)"
    fi
 
-   if [ "$DOCKER_USER" != root ] && ! id -nG "$DOCKER_USER" | grep -qw docker; then
-      fail "$DOCKER_USER is not in the docker group"
-   fi
-
-   if [ "$DFS_MODE" = apply ] && [ "$DOCKER_USER" != root ]; then
-      info "Log out and back in (or run: newgrp docker) for the docker group to take effect"
+   if [ "$DOCKER_USER" != root ] && in_docker_group; then
+      warn "$DOCKER_USER is in the docker group: root without a password (DOCKER_GROUP=0 removes it)"
+      if [ "$DFS_MODE" = apply ]; then
+         info "Log out and back in (or run: newgrp docker) for the docker group to take effect"
+      fi
    fi
    check_summary
 }

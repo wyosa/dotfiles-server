@@ -51,12 +51,20 @@ while read -r id name; do
          MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}" \
             exec $tool -uroot --all-databases --single-transaction --routines --events --triggers'
    elif has "$id" mongodump; then
+      # The password goes through a --config file, not -p: arguments of a
+      # container process show up in `ps` on the host for every user. Old
+      # mongodump (MongoDB < 4.4 tools) has no --config and gets -p.
       dump "$name" mongo.archive.gz docker exec "$id" sh -c '
-         if [ -n "${MONGO_INITDB_ROOT_USERNAME:-}" ]; then
-            exec mongodump --archive --quiet --authenticationDatabase admin \
-               -u "$MONGO_INITDB_ROOT_USERNAME" -p "${MONGO_INITDB_ROOT_PASSWORD:-}"
+         [ -n "${MONGO_INITDB_ROOT_USERNAME:-}" ] || exec mongodump --archive --quiet
+         set -- --archive --quiet --authenticationDatabase admin -u "$MONGO_INITDB_ROOT_USERNAME"
+         if ! mongodump --help 2>&1 | grep -q -- "--config"; then
+            exec mongodump "$@" -p "${MONGO_INITDB_ROOT_PASSWORD:-}"
          fi
-         exec mongodump --archive --quiet'
+         conf=$(mktemp) || exit 1
+         trap "rm -f \"$conf\"" EXIT
+         # YAML single quotes: a quote inside is doubled.
+         printf "password: '"'"'%s'"'"'\n" "$(printf %s "${MONGO_INITDB_ROOT_PASSWORD:-}" | sed "s/'"'"'/'"'"''"'"'/g")" >"$conf"
+         mongodump "$@" --config "$conf"'
    fi
 done < <(docker ps --format '{{.ID}} {{.Names}}')
 

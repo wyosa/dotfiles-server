@@ -71,7 +71,26 @@ run_steps() {
       section "📋 Summary"
       printf '   %s\n' "${results[@]}"
    fi
+   [ "${args[0]:-}" = --check ] || warn_secrets
    return "$failed"
+}
+
+# Once set up, the server keeps these root-only (/etc/server-alerts,
+# /etc/restic) or never needs them again (a Tailscale auth key): a copy in
+# server.env is just one more place to steal them from.
+warn_secrets() {
+   local file="${DFS_CONFIG:-$DFS_ROOT/server.env}" key found=()
+   [ -f "$file" ] || return 0
+   for key in TG_BOT_TOKEN RESTIC_PASSWORD AWS_SECRET_ACCESS_KEY B2_ACCOUNT_KEY TS_AUTHKEY; do
+      if grep -qE "^[[:space:]]*(export[[:space:]]+)?$key=[^[:space:]#]" "$file"; then
+         found+=("$key")
+      fi
+   done
+   [ ${#found[@]} -gt 0 ] || return 0
+   echo ""
+   warn "$(basename "$file") still holds ${found[*]}."
+   echo "   Once their steps are done, delete them from $file (and from hosts/<host>.env"
+   echo "   if you deploy): re-runs keep the stored values."
 }
 
 expand_steps() {

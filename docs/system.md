@@ -11,8 +11,24 @@ bash scripts/system.sh
 | swap | `/swapfile` of `SWAP_MB` (suggested: RAM size, at most 4 GB), swappiness 10; skipped in containers |
 | locale | `en_US.UTF-8` generated |
 | time sync | systemd-timesyncd, unless chrony/ntp already runs |
+| kernel hardening | sysctl, see below; skipped in containers |
 | journald | logs capped at `JOURNAL_MAX_USE` (500M) |
 | login summary | see below |
+
+## Kernel hardening
+
+`/etc/sysctl.d/90-dotfiles-server-hardening.conf`:
+
+- no ICMP redirects or source routing — routes can't be hijacked from the
+  local network;
+- kernel pointers and `dmesg` hidden from users, `ptrace` only of own child
+  processes (a compromised process can't read another's memory), no core
+  dumps of setuid programs, unprivileged BPF off;
+- `fs.protected_*`: no symlink, hardlink, FIFO or file tricks in
+  world-writable directories.
+
+`ip_forward`, `rp_filter` and `accept_ra` are left alone: Docker, Tailscale
+and IPv6 clouds need them. `--check` compares the effective values.
 
 ## Login summary
 

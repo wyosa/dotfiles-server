@@ -4,8 +4,16 @@
 bash scripts/services/docker.sh
 ```
 
-Docker Engine and the Compose plugin from Docker's repository; your user
-joins the `docker` group (log in again). An existing Docker is kept.
+Docker Engine and the Compose plugin from Docker's repository (its signing
+key is checked against the fingerprint from Docker's docs). An existing
+Docker is kept.
+
+## docker group
+
+The `docker` group is root without a password: whoever runs as its member
+can mount `/` into a container. So the step doesn't add you by default and
+removes you if you were added earlier — the shell aliases (`docker`, `dc`,
+`dps`…) go through `sudo` instead. `DOCKER_GROUP=1` adds you (log in again).
 
 ## Settings
 
@@ -17,6 +25,7 @@ new file, the old one is put back.
 |---|---|
 | log rotation | `json-file` logs: 10 MB × 3 per container instead of growing without limit |
 | live-restore | containers keep running while Docker restarts or upgrades (not with Swarm) |
+| no-new-privileges | setuid binaries inside a container can't raise privileges; one container opts out with `security_opt: ["no-new-privileges=false"]` |
 | ports on 127.0.0.1 | `DOCKER_LOCAL_PORTS=1`, see below |
 
 New settings apply to containers and networks created afterwards:

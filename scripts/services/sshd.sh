@@ -75,8 +75,50 @@ key_only_guard() {
    esac
 }
 
+# Keys only is the default when it can't lock anyone out: it is already on,
+# or admins have keys and this session logged in with one. Without an SSH
+# session only cloud-init counts (no sudo, no terminal): `sudo -i` drops
+# SSH_CONNECTION too, and its session may have used a password.
+key_only_default() {
+   local method
+   if key_only_enabled; then
+      echo y
+      return 0
+   fi
+   if [ -z "$(admin_key_owners)" ]; then
+      echo n
+      return 0
+   fi
+   method=$(session_auth_method)
+   if [ "$method" = publickey ]; then
+      echo y
+   elif [ -z "${SSH_CONNECTION:-}" ] && [ -z "${SUDO_USER:-}" ] && [ ! -t 0 ]; then
+      echo y
+   else
+      echo n
+   fi
+}
+
+# root over SSH only with a key (cloud images often ship "PermitRootLogin
+# yes"); "no" and forced-commands-only stay. Not when this session is root
+# without a key: its next password login would be refused.
+root_login_line() {
+   local policy
+   policy=$(sudo /usr/sbin/sshd -T | awk '$1 == "permitrootlogin" {print $2}')
+   # Ours from an earlier run shows up as without-password: keep it.
+   if sudo grep -qx 'PermitRootLogin prohibit-password' "$MANAGED_CONFIG" 2>/dev/null; then
+      policy=yes
+   fi
+   [ "$policy" = yes ] || return 0
+   if [ "$(id -u)" -eq 0 ] && ! admin_key_owners | grep -q '^root '; then
+      warn "root has no SSH key — root keeps logging in with a password (add one: ssh-copy-id root@server)" >&2
+      return 0
+   fi
+   echo "PermitRootLogin prohibit-password"
+}
+
 apply() {
-   local backup_dir temp_config effective ports root_policy key_only=""
+   local backup_dir temp_config effective ports root_line key_only=""
 
    info "Configuring SSH..."
    if [ ! -x /usr/sbin/sshd ]; then
@@ -84,17 +126,24 @@ apply() {
    fi
    sshd_prepare
 
-   # Optional: keys only (SSH_KEY_ONLY=1). Checked before anything changes.
-   ask_yn SSH_KEY_ONLY "   Allow SSH login only with keys (turn passwords off)?" "$(key_only_enabled && echo y || echo n)"
+   # Keys only (SSH_KEY_ONLY). Checked before anything changes.
+   ask_yn SSH_KEY_ONLY "   Allow SSH login only with keys (turn passwords off)?" "$(key_only_default)"
    if [ "$SSH_KEY_ONLY" = 1 ]; then
-      key_only_guard || return 1
-      key_only=$'PasswordAuthentication no\nKbdInteractiveAuthentication no'
-      # root keeps logging in, but only with a key; "no" stays "no".
-      root_policy=$(sudo /usr/sbin/sshd -T | awk '$1 == "permitrootlogin" {print $2}')
-      if [ "$root_policy" = yes ] || sudo grep -qx 'PermitRootLogin prohibit-password' "$MANAGED_CONFIG" 2>/dev/null; then
-         key_only+=$'\nPermitRootLogin prohibit-password'
+      # The guard is for turning passwords off; keeping them off changes nothing.
+      if ! key_only_enabled; then
+         key_only_guard || return 1
       fi
+      key_only=$'PasswordAuthentication no\nKbdInteractiveAuthentication no'
    fi
+   root_line=$(root_login_line)
+   SSH_TCP_FORWARDING=${SSH_TCP_FORWARDING:-local}
+   case "$SSH_TCP_FORWARDING" in
+      no | local | yes) ;;
+      *)
+         err "Invalid SSH_TCP_FORWARDING: $SSH_TCP_FORWARDING (no, local or yes)"
+         return 1
+         ;;
+   esac
 
    backup_dir=$(sudo mktemp -d /etc/ssh/dotfiles-backup.XXXXXX)
    temp_config=$(mktemp)
@@ -114,7 +163,25 @@ apply() {
       echo "PubkeyAuthentication yes"
       # 6 (OpenSSH's default): agents with several keys need the tries.
       echo "MaxAuthTries 6"
+      echo "LoginGraceTime 30"
       echo "X11Forwarding no"
+      echo "PermitTunnel no"
+      # A forwarded agent lets root here use your local keys while you are
+      # logged in (SSH_AGENT_FORWARDING=1 allows it).
+      if [ "${SSH_AGENT_FORWARDING:-0}" != 1 ]; then
+         echo "AllowAgentForwarding no"
+      fi
+      # local: -L/-D tunnels (127.0.0.1-only Docker ports, VS Code Remote)
+      # work, -R can't publish ports from here (SSH_TCP_FORWARDING).
+      echo "AllowTcpForwarding $SSH_TCP_FORWARDING"
+      # Drop dead connections after ~10 minutes.
+      echo "ClientAliveInterval 300"
+      echo "ClientAliveCountMax 2"
+      # No distribution and patch level in the greeting.
+      echo "DebianBanner no"
+      if [ -n "$root_line" ]; then
+         echo "$root_line"
+      fi
       if [ -n "$key_only" ]; then
          echo "# Keys only (SSH_KEY_ONLY=1)"
          echo "$key_only"
@@ -161,6 +228,27 @@ prune_backups() {
       while IFS= read -r dir; do
          sudo rm -r -- "$dir"
       done
+}
+
+# Every setting of our file must be in effect (sshd -T prints lowercase
+# names, and prohibit-password as without-password; older builds don't print
+# DebianBanner at all — what it doesn't print can't be checked).
+verify_managed() {
+   local effective=$1 key value want total=0 off=0
+   while read -r key value; do
+      case "$key" in '' | \#*) continue ;; esac
+      grep -q "^${key,,} " <<<"$effective" || continue
+      want="${key,,} ${value,,}"
+      [ "$want" = "permitrootlogin prohibit-password" ] && want="permitrootlogin without-password"
+      total=$((total + 1))
+      if ! grep -qx "$want" <<<"$effective"; then
+         off=$((off + 1))
+         fail "$key $value is not in effect (sshd -T: $(grep "^${key,,} " <<<"$effective" || echo none))"
+      fi
+   done < <(sudo cat "$MANAGED_CONFIG" 2>/dev/null)
+   if [ "$total" -gt 0 ] && [ "$off" -eq 0 ]; then
+      pass "all $total settings of $MANAGED_CONFIG are in effect"
+   fi
 }
 
 rollback() {
@@ -213,6 +301,10 @@ verify() {
       pass "managed config is included first"
    else
       fail "$MANAGED_CONFIG is not included by $MAIN_CONFIG"
+   fi
+   verify_managed "$effective"
+   if grep -qx 'permitrootlogin yes' <<<"$effective"; then
+      fail "root may log in with a password (PermitRootLogin yes)"
    fi
 
    # Ubuntu 22.10+ may run SSH via socket activation (ssh.socket).

@@ -92,9 +92,11 @@ export NONINTERACTIVE
 
 # Values are taken literally — no shell expansion, so passwords with $, &, '
 # or spaces survive. KEY=value, KEY="value" or KEY='value'; text after
-# " #" on an unquoted value is a comment.
+# " #" on an unquoted value is a comment. Only settings documented in
+# server.env.example are read: a typo, PATH or LD_PRELOAD is skipped with a
+# warning instead of being exported to every step.
 load_config() {
-   local file="${DFS_CONFIG:-$DFS_ROOT/server.env}" line key val
+   local file="${DFS_CONFIG:-$DFS_ROOT/server.env}" line key val known
    [ "${DFS_CONFIG_LOADED:-}" = 1 ] && return 0
    export DFS_CONFIG_LOADED=1
    if [ ! -f "$file" ]; then
@@ -109,12 +111,17 @@ load_config() {
       chmod 600 "$file"
       info "$(basename "$file") holds secrets — permissions set to 600"
    fi
+   known=" $(sed -nE 's/^# ?([A-Z][A-Z0-9_]*)=.*/\1/p' "$DFS_ROOT/server.env.example" | tr '\n' ' ') "
    while IFS= read -r line || [ -n "$line" ]; do
       line=${line#"${line%%[![:space:]]*}"}
       line=${line#export }
       [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
       key=${BASH_REMATCH[1]}
       val=${BASH_REMATCH[2]}
+      if [[ "$known" != *" $key "* ]]; then
+         warn "${file##*/}: unknown setting $key — ignored (see server.env.example)"
+         continue
+      fi
       [ -n "${!key+x}" ] && continue
       case "$val" in
          \"*)
@@ -250,6 +257,30 @@ apt_install() {
       -o DPkg::Lock::Timeout=300 \
       -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
       "${missing[@]}"
+}
+
+# apt_repo_key URL DEST FINGERPRINT — installs a repository signing key only
+# when its primary key is exactly FINGERPRINT: HTTPS alone would trust whatever
+# the server (or anyone who controls it) hands out.
+apt_repo_key() {
+   local url=$1 dest=$2 want=$3 tmp got
+   apt_install curl ca-certificates gnupg
+   tmp=$(mktemp -d)
+   if ! curl -fsSL --retry 3 -o "$tmp/key" "$url"; then
+      rm -rf "$tmp"
+      err "Cannot download $url"
+      return 1
+   fi
+   got=$(GNUPGHOME="$tmp" gpg --batch --show-keys --with-colons "$tmp/key" 2>/dev/null |
+      awk -F: '$1 == "pub" {p = 1; next} p && $1 == "fpr" {print $10; p = 0}' | paste -sd' ' -)
+   if [ "$got" != "$want" ]; then
+      rm -rf "$tmp"
+      err "$url: key ${got:-unreadable}, expected $want — not installed"
+      return 1
+   fi
+   sudo install -d -m 755 "$(dirname "$dest")"
+   sudo install -m 644 "$tmp/key" "$dest"
+   rm -rf "$tmp"
 }
 
 # ── SSH & UFW ──────────────────────────────────────────────

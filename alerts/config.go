@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -88,11 +89,7 @@ func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config
 	cfg := &Config{
 		Path:       path,
 		Token:      strings.TrimSpace(get("TG_BOT_TOKEN")),
-		APIURL:     strings.TrimRight(strings.TrimSpace(get("TG_API_URL")), "/"),
 		ServerName: strings.TrimSpace(get("SERVER_NAME")),
-	}
-	if cfg.APIURL == "" {
-		cfg.APIURL = defaultAPIURL
 	}
 	if cfg.StateDir = strings.TrimSpace(get("STATE_DIR")); cfg.StateDir == "" {
 		cfg.StateDir = defaultStateDir
@@ -114,6 +111,7 @@ func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config
 	}
 
 	p := valueParser{get: get}
+	cfg.APIURL = p.apiURL("TG_API_URL")
 	cfg.SSHLogin = p.bool("ALERT_SSH_LOGIN", true)
 	cfg.DiskPercent = p.percent("ALERT_DISK_PERCENT", 90)
 	if cfg.DiskPercent > 0 && cfg.DiskPercent < 10 && p.err == nil {
@@ -282,6 +280,29 @@ func (p *valueParser) httpURL(key string) string {
 		return ""
 	}
 	return v
+}
+
+// apiURL: every request path carries the bot token, so the Bot API must be
+// reached over https; plain http only to a server on this machine.
+func (p *valueParser) apiURL(key string) string {
+	v := strings.TrimRight(strings.TrimSpace(p.get(key)), "/")
+	if v == "" {
+		return defaultAPIURL
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" || !(u.Scheme == "https" || u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+		p.setErr(key, v, "an https URL (http only for localhost)")
+		return defaultAPIURL
+	}
+	return v
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (p *valueParser) duration(key string, def, minimum time.Duration) time.Duration {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,9 +107,10 @@ type gitRunner func(ctx context.Context, args ...string) (string, error)
 
 // gitArgv builds the git command line for repo: through runuser when we are
 // root and the repository belongs to someone else (their keys and config
-// apply, and git trusts only its owner's repository), directly otherwise.
+// apply), directly otherwise. git's own ownership check (safe.directory)
+// stays on: a repository whose .git belongs to another user is refused.
 func gitArgv(repo, owner string, ownerUID uint32, euid int, args ...string) []string {
-	git := append([]string{"git", "-c", "safe.directory=" + repo,
+	git := append([]string{"git",
 		// a stalled HTTPS transfer gives up instead of hanging
 		"-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30",
 		"-C", repo}, args...)
@@ -125,7 +127,9 @@ var gitEnv = []string{
 }
 
 func repoGit(repo string) (gitRunner, error) {
-	uid, err := fileOwner(repo)
+	// The owner of .git, not of the work tree: .git/config decides which
+	// commands git runs (core.sshCommand, remote.*.uploadpack…).
+	uid, err := fileOwner(filepath.Join(repo, ".git"))
 	if err != nil {
 		return nil, fmt.Errorf("DFS_REPO: %w", err)
 	}

@@ -8,6 +8,45 @@ AUTOUPGRADE_FILE="/etc/apt/apt.conf.d/20auto-upgrades"
 REBOOT_BIN=/usr/local/sbin/server-auto-reboot
 REBOOT_SERVICE=/etc/systemd/system/server-auto-reboot.service
 REBOOT_TIMER=/etc/systemd/system/server-auto-reboot.timer
+ORIGINS_FILE=/etc/apt/apt.conf.d/51dotfiles-server-origins
+NEEDRESTART_CONF=/etc/needrestart/conf.d/dotfiles-server.conf
+
+# Docker and Tailscale come from their own repositories, which the
+# distribution's 50unattended-upgrades doesn't cover: runc/containerd escapes
+# and Tailscale advisories would never be patched. live-restore (docker
+# step) keeps containers running while dockerd is upgraded.
+setup_extra_origins() {
+   echo ""
+   ask_yn UPGRADES_EXTRA_REPOS "   Also install Docker and Tailscale updates automatically?" y
+   if [ "$UPGRADES_EXTRA_REPOS" != 1 ]; then
+      sudo rm -f "$ORIGINS_FILE"
+      echo "   ⏭️  Docker and Tailscale: manual updates"
+      return 0
+   fi
+   sudo tee "$ORIGINS_FILE" >/dev/null <<'EOF'
+// Managed by dotfiles-server (scripts/services/unattended-upgrades.sh)
+Unattended-Upgrade::Origins-Pattern {
+   "site=download.docker.com";
+   "site=pkgs.tailscale.com";
+};
+EOF
+   echo "   📄 $ORIGINS_FILE — Docker and Tailscale updates too"
+}
+
+# Only a kernel update flags a reboot: after an OpenSSL or libc security
+# update sshd and other daemons keep running the old code until restarted.
+# needrestart restarts them after every upgrade (not docker: its default
+# list skips it).
+setup_needrestart() {
+   apt_install needrestart
+   sudo install -d -m 755 /etc/needrestart/conf.d
+   sudo tee "$NEEDRESTART_CONF" >/dev/null <<'EOF'
+# Managed by dotfiles-server (scripts/services/unattended-upgrades.sh)
+# Restart services that still use replaced libraries, without asking.
+$nrconf{restart} = 'a';
+EOF
+   echo "   🔁 needrestart restarts services after library updates"
+}
 
 # Our own reboot timer rather than unattended-upgrades' Automatic-Reboot:
 # it waits for a running backup, tells Telegram first, and never reboots
@@ -77,6 +116,8 @@ EOF
    # (Debian security needs label=Debian-Security, which a hand-written
    # "${ORIGIN}:${codename}-security" entry silently fails to match).
    echo "   📄 $AUTOUPGRADE_FILE — daily security updates"
+   setup_extra_origins
+   setup_needrestart
 
    # Some images ship the apt timers disabled or masked.
    sudo systemctl unmask apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
@@ -109,6 +150,18 @@ verify() {
       pass "security origin is allowed"
    else
       fail "no security origin in Unattended-Upgrade::Origins-Pattern/Allowed-Origins"
+   fi
+
+   if [ -f "$ORIGINS_FILE" ]; then
+      pass "Docker and Tailscale updates are installed automatically"
+   else
+      info "Docker and Tailscale updates are manual (UPGRADES_EXTRA_REPOS=1)"
+   fi
+
+   if pkg_installed needrestart && grep -qs "restart} = 'a'" "$NEEDRESTART_CONF"; then
+      pass "needrestart restarts services after library updates"
+   else
+      fail "needrestart is missing or not automatic ($NEEDRESTART_CONF)"
    fi
 
    if systemctl is-enabled --quiet apt-daily-upgrade.timer && systemctl is-active --quiet apt-daily-upgrade.timer; then

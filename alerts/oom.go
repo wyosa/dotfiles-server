@@ -24,7 +24,10 @@ var (
 	oomdRe = regexp.MustCompile(`^Killed (\S+) due to (memory|swap)`)
 )
 
-const maxOOMListed = 5
+const (
+	maxOOMListed = 5
+	oomdUnit     = "systemd-oomd.service"
+)
 
 type oomKill struct {
 	Name string
@@ -55,7 +58,7 @@ func parseOOM(e journalEntry) (oomKill, bool) {
 		}
 		return k, true
 	}
-	if e.Ident == "systemd-oomd" {
+	if e.Unit == oomdUnit {
 		if m := oomdRe.FindStringSubmatch(strings.TrimSpace(text)); m != nil {
 			name := m[1][strings.LastIndex(m[1], "/")+1:]
 			return oomKill{Name: name}, true
@@ -122,9 +125,10 @@ func (d *daemon) watchOOM(ctx context.Context) {
 			d.sendOrQueue(ctx, oomText(kills))
 		}
 	}
+	// Trusted fields only: a user can't log as the kernel or from this unit.
 	d.watchJournal(ctx, journalWatch{
 		name:    "oom",
-		filters: []string{"_TRANSPORT=kernel", "+", "SYSLOG_IDENTIFIER=systemd-oomd"},
+		filters: []string{"_TRANSPORT=kernel", "+", "_SYSTEMD_UNIT=" + oomdUnit},
 		cursor:  func(st *botState) *string { return &st.KernelCursor },
 		handle: func(e journalEntry) bool {
 			if k, ok := parseOOM(e); ok {

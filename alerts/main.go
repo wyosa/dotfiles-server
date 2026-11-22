@@ -19,7 +19,8 @@ import (
 	"time"
 )
 
-var version = "1.1.0"
+// version is set by the release build: -ldflags "-X main.version=1.2.0".
+var version = "dev"
 
 const usageText = `server-alerts — Telegram alerts and status bot for a Linux server
 
@@ -32,7 +33,8 @@ Commands:
   event KIND [k=v]  send a formatted alert from a hook: ban, backup-failed
                     (see server-alerts event -h)
   whoami            check TG_BOT_TOKEN and print the bot's @username
-  chats             list chats that wrote to the bot (to find TG_CHAT_ID)
+  chats             list chats that wrote to the bot (to find TG_CHAT_ID);
+                    -code CODE: only chats that sent a message containing CODE
   upgrades-report   report the last unattended-upgrades run [-log PATH]
   status            print the server status
   stats             print metrics sparklines [-range 1h|24h|7d]
@@ -226,7 +228,9 @@ func cmdWhoami(args []string) int {
 }
 
 func cmdChats(args []string) int {
-	cfg, code := newCLI("chats").parse(args)
+	c := newCLI("chats")
+	match := c.fs.String("code", "", "only chats that sent a message containing this code")
+	cfg, code := c.parse(args)
 	if cfg == nil {
 		return code
 	}
@@ -237,7 +241,7 @@ func cmdChats(args []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// No offset: updates are not confirmed, so the daemon still receives them.
-	updates, err := newTelegram(cfg).GetUpdates(ctx, 0, 0, allowedUpdates)
+	updates, err := newTelegram(cfg).GetUpdates(ctx, 0, 0, chatsUpdates)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.Code == 409 {
@@ -245,6 +249,9 @@ func cmdChats(args []string) int {
 		}
 		fail(err)
 		return 1
+	}
+	if *match != "" {
+		updates = updatesWithText(updates, *match)
 	}
 	for _, chat := range uniqueChats(updates) {
 		fmt.Printf("%d\t%s\t%s\n", chat.ID, chat.Type, chat.displayName())

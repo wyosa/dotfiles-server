@@ -38,6 +38,9 @@ type daemon struct {
 
 	checkErrs map[string]string // last logged error per check (monitor goroutine only)
 
+	foreignMu sync.Mutex
+	foreign   map[int64]bool // chats whose ignored updates were logged
+
 	pinger   *pinger       // HC_PING_URL heartbeat; nil when off
 	dotfiles dotfilesState // DFS_REPO update check
 }
@@ -298,9 +301,24 @@ func (d *daemon) saveAlertState(st alertState) {
 	}
 }
 
+// maxPendingAlerts bounds the retry queue: a flood of events while Telegram
+// is unreachable must not grow the state file without limit.
+const maxPendingAlerts = 100
+
 // queueAlert keeps an alert that could not be sent; the monitor retries it.
+// A full queue drops its oldest alerts.
 func (d *daemon) queueAlert(item string) {
-	d.store.update(func(bs *botState) { bs.PendingAlerts = append(bs.PendingAlerts, item) })
+	dropped := 0
+	d.store.update(func(bs *botState) {
+		bs.PendingAlerts = append(bs.PendingAlerts, item)
+		if n := len(bs.PendingAlerts) - maxPendingAlerts; n > 0 {
+			bs.PendingAlerts = append([]string(nil), bs.PendingAlerts[n:]...)
+			dropped = n
+		}
+	})
+	if dropped > 0 {
+		log.Printf("alert queue full (%d): dropped the %d oldest", maxPendingAlerts, dropped)
+	}
 }
 
 func (d *daemon) flushPendingAlerts(ctx context.Context) {
@@ -313,11 +331,31 @@ func (d *daemon) flushPendingAlerts(ctx context.Context) {
 		log.Printf("send queued alerts: %v", err)
 		return
 	}
-	d.store.update(func(bs *botState) {
-		if len(bs.PendingAlerts) >= len(items) {
-			bs.PendingAlerts = bs.PendingAlerts[len(items):]
+	d.store.update(func(bs *botState) { bs.PendingAlerts = withoutSent(bs.PendingAlerts, items) })
+}
+
+// withoutSent removes the sent items from the front of the queue. While they
+// were being sent, the oldest of them may have been dropped already.
+func withoutSent(queue, sent []string) []string {
+	for k := 0; k < len(sent); k++ {
+		rest := sent[k:]
+		if len(queue) >= len(rest) && equalStrings(queue[:len(rest)], rest) {
+			return queue[len(rest):]
 		}
-	})
+	}
+	return queue
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // logCheckError logs a check error only when it changes, to avoid log spam.

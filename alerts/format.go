@@ -209,14 +209,6 @@ func formatDuration(d time.Duration) string {
 	}
 }
 
-// joinCapped joins up to n items and mentions how many were left out.
-func joinCapped(items []string, n int, sep string) string {
-	if len(items) <= n {
-		return strings.Join(items, sep)
-	}
-	return fmt.Sprintf("%s (+%d more)", strings.Join(items[:n], sep), len(items)-n)
-}
-
 func plural(n int, word string) string {
 	if n == 1 {
 		return fmt.Sprintf("1 %s", word)

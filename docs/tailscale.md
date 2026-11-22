@@ -4,9 +4,15 @@
 bash scripts/services/tailscale.sh
 ```
 
-Installs Tailscale from its repository and joins the tailnet: with
-`TS_AUTHKEY`, or by opening the printed URL. UDP 41641 is opened in UFW for
-direct connections.
+Installs Tailscale from its repository (signing key checked against its
+fingerprint) and joins the tailnet: with `TS_AUTHKEY`, or by opening the
+printed URL. UDP 41641 is opened in UFW for direct connections. fail2ban
+stops banning tailnet addresses (100.64.0.0/10), so a mistyped password
+there can't lock you out.
+
+Use a one-off auth key (not reusable) and delete `TS_AUTHKEY` from
+`server.env` afterwards: a leaked reusable key adds anyone's machine to your
+tailnet. Updates are installed automatically ([updates.md](updates.md)).
 
 ## SSH only through the tailnet
 
