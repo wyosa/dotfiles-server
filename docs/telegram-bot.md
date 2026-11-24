@@ -12,11 +12,11 @@ that sent it — not from whoever wrote to a new bot first. It installs the bot
 and runs it as `server-alerts.service`, sandboxed — started at boot,
 restarted if it crashes. Then send `/start`.
 
-The binary comes from this repository's GitHub release pinned in
-`alerts/RELEASE`: it is downloaded and installed only when its SHA-256 matches
-the one in the repository, so servers need no Go toolchain. Building from
-source instead (forks, development): `ALERTS_BUILD=1`. Publishing a release:
-[development.md](development.md#releases).
+The bot is built on the server from `alerts/` with the distribution's Go
+(`golang-go`, installed on first use): nothing is downloaded but signed
+source ([dfs.md](dfs.md#signed-updates)). Its version is a hash of that
+source; `dfs update` rebuilds it when the source changes, and
+`dfs check alerts` tells whether the running binary matches.
 
 Turn on two-step verification in Telegram (Settings → Privacy → Two-Step
 Verification): whoever controls your Telegram account controls the panel.

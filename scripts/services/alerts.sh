@@ -4,16 +4,12 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
-# Telegram alerts bot (Go source: alerts/, binary from the release pinned in
-# alerts/RELEASE). Configure it separately:
+# Telegram alerts bot, built here from its Go source in alerts/ (apt's
+# golang-go). Configure it separately:
 #   bash scripts/services/alerts.sh          (asks for bot token and chat id)
 #   bash scripts/services/alerts.sh --yes    (TG_BOT_TOKEN, TG_CHAT_ID in server.env)
 
 SRC_DIR="$DFS_ROOT/alerts"
-# Release tag and SHA-256 of each binary — the server never runs a binary
-# whose hash is not in this (signed) repository. `task release` writes it.
-RELEASE_FILE="$SRC_DIR/RELEASE"
-UPSTREAM_REPO=wyosa/dotfiles-server
 BIN=/usr/local/bin/server-alerts
 CONF_DIR=/etc/server-alerts
 CONF="$CONF_DIR/config.env"
@@ -31,87 +27,39 @@ current() {
 # Token-only bot calls; never read the root-only config.
 bot() { TG_BOT_TOKEN="$token" "$BIN" "$@" -config /dev/null; }
 
-# Building on the server needs a Go toolchain there: only on request
-# (ALERTS_BUILD=1), for forks and development.
-build_binary() {
-   local out version
-   if ! command -v go >/dev/null; then
-      info "Go is not installed — installing golang-go to build the bot"
-      apt_install golang-go
-   fi
-   version=$(go env GOVERSION 2>/dev/null || go version | awk '{print $3}')
-   echo "   🔨 Building server-alerts with $version (ALERTS_BUILD=1)..."
-   out=$(mktemp -d)
-   (cd "$SRC_DIR" && CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
-      go build -trimpath -ldflags='-s -w' -o "$out/server-alerts" .)
-   sudo install -m 755 "$out/server-alerts" "$BIN"
-   rm -rf "$out"
+# source_version names the source in alerts/: a hash of what goes into the
+# binary (go.mod and the non-test .go files). The binary carries it, so an
+# unchanged source is not built again.
+source_version() {
+   (
+      cd "$SRC_DIR"
+      find . -maxdepth 1 \( -name go.mod -o -name '*.go' \) ! -name '*_test.go' -print0 |
+         LC_ALL=C sort -z | xargs -0 cat
+   ) | sha256sum | cut -c1-12
 }
 
-release_version() { awk '$1 == "version" {print $2}' "$RELEASE_FILE" 2>/dev/null; }
-release_asset() { echo "server-alerts-linux-$(dpkg --print-architecture)"; }
-release_sum() { awk -v a="$(release_asset)" '$1 == "sha256" && $2 == a {print $3}' "$RELEASE_FILE" 2>/dev/null; }
-
-# owner/repo of the origin remote on GitHub (a fork publishes its own
-# releases), else upstream. The hash check makes the source irrelevant.
-release_repo() {
-   local url
-   url=$(git -C "$DFS_ROOT" remote get-url origin 2>/dev/null || true)
-   url=${url%.git}
-   if [[ "$url" =~ github\.com[:/]([^/]+/[^/]+)$ ]]; then
-      echo "${BASH_REMATCH[1]}"
-   else
-      echo "$UPSTREAM_REPO"
-   fi
-}
-
-installed_is_release() {
-   local sum
-   sum=$(release_sum)
-   [ -n "$sum" ] && [ -x "$BIN" ] && echo "$sum  $BIN" | sha256sum -c --quiet >/dev/null 2>&1
-}
-
-# The binary from the GitHub release pinned in alerts/RELEASE, checked
-# against its SHA-256 before it is installed.
-install_release() {
-   local version asset sum url tmp
-   version=$(release_version)
-   asset=$(release_asset)
-   sum=$(release_sum)
-   if [ -z "$version" ] || [ -z "$sum" ]; then
-      err "alerts/RELEASE has no $asset — publish one (task release) or build here: ALERTS_BUILD=1"
-      return 1
-   fi
-   if installed_is_release; then
-      echo "   ✅ server-alerts $version is installed"
-      return 0
-   fi
-   apt_install curl ca-certificates
-   url="https://github.com/$(release_repo)/releases/download/$version/$asset"
-   echo "   📥 server-alerts $version ($asset)"
-   tmp=$(mktemp -d)
-   if ! curl -fsSL --retry 3 -o "$tmp/$asset" "$url"; then
-      rm -rf "$tmp"
-      err "Download failed: $url"
-      return 1
-   fi
-   if ! echo "$sum  $tmp/$asset" | sha256sum -c --quiet >/dev/null 2>&1; then
-      rm -rf "$tmp"
-      err "$asset: SHA-256 differs from alerts/RELEASE — not installed"
-      return 1
-   fi
-   sudo install -m 755 "$tmp/$asset" "$BIN"
-   rm -rf "$tmp"
-}
-
+# The bot is built from the source that dfs update pulled (signed commits
+# only, docs/dfs.md) with Debian's or Ubuntu's Go, not downloaded.
 install_binary() {
+   local version out
    # ps for /top, journalctl for /logs — minimal images may lack procps.
    apt_install procps
-   if [ "${ALERTS_BUILD:-0}" = 1 ]; then
-      build_binary
-   else
-      install_release
+   version=$(source_version)
+   if [ "$("$BIN" version 2>/dev/null || true)" = "$version" ]; then
+      echo "   ✅ server-alerts $version is built from this source"
+      return 0
    fi
+   command -v go >/dev/null || apt_install golang-go
+   echo "   🔨 Building server-alerts $version with $(go env GOVERSION)..."
+   out=$(mktemp -d)
+   if ! (cd "$SRC_DIR" && CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
+      go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$out/server-alerts" .); then
+      rm -rf "$out"
+      err "Building server-alerts failed"
+      return 1
+   fi
+   sudo install -m 755 "$out/server-alerts" "$BIN"
+   rm -rf "$out"
 }
 
 ask_token() {
@@ -351,21 +299,20 @@ apply() {
 }
 
 verify() {
-   local mode
+   local mode built
    section "🔍 Telegram alerts"
    if [ "$DFS_MODE" = check ] && ! sudo test -f "$CONF"; then
       info "Alerts are not configured — skipped (bash scripts/services/alerts.sh)"
       return 0
    fi
 
+   built=$("$BIN" version 2>/dev/null || true)
    if [ ! -x "$BIN" ]; then
       fail "$BIN is missing"
-   elif installed_is_release; then
-      pass "server-alerts $(release_version) — SHA-256 matches alerts/RELEASE"
-   elif [ "${ALERTS_BUILD:-0}" = 1 ]; then
-      info "server-alerts $("$BIN" version 2>/dev/null) was built from source (ALERTS_BUILD=1)"
+   elif [ "$built" = "$(source_version)" ]; then
+      pass "server-alerts $built — built from this source"
    else
-      fail "$BIN is not the release pinned in alerts/RELEASE (re-run: bash scripts/services/alerts.sh)"
+      fail "server-alerts ${built:-?} is not built from this source (re-run: bash scripts/services/alerts.sh)"
    fi
 
    mode=$(sudo stat -c '%a' "$CONF" 2>/dev/null || true)

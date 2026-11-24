@@ -1,6 +1,0 @@
-# server-alerts binaries that scripts/services/alerts.sh installs: the GitHub
-# release tag and the SHA-256 of each asset ("sha256 <asset> <hex>").
-# Servers refuse any other binary. Written by `task release` — not by hand.
-version v1.0.0
-sha256 server-alerts-linux-amd64 edb6e1d3a37dee0adeb210b7c1a32db34c2e23cf08f0d35cc82380fc032282da
-sha256 server-alerts-linux-arm64 3d8c2c2c0c8e60354de9401a8c055d44c3d3c01d62eeb38073285f492e74f510

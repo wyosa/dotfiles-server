@@ -19,7 +19,8 @@ import (
 	"time"
 )
 
-// version is set by the release build: -ldflags "-X main.version=1.2.0".
+// version is set by scripts/services/alerts.sh: a hash of the source it was
+// built from (-ldflags "-X main.version=…").
 var version = "dev"
 
 const usageText = `server-alerts — Telegram alerts and status bot for a Linux server

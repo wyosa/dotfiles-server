@@ -38,9 +38,9 @@ step_for() {
       scripts/services/firewall.sh) echo firewall ;;
       scripts/services/fail2ban.sh) echo fail2ban ;;
       scripts/services/unattended-upgrades.sh | scripts/bin/server-auto-reboot) echo upgrades ;;
-      # The bot comes from the release pinned in alerts/RELEASE; source
-      # changes reach servers with the next release.
-      scripts/services/alerts.sh | alerts/RELEASE | alerts/server-alerts.service) echo alerts ;;
+      # The bot is built here: any change to what goes into it rebuilds it.
+      alerts/*_test.go) ;;
+      scripts/services/alerts.sh | alerts/*.go | alerts/go.mod | alerts/server-alerts.service) echo alerts ;;
       scripts/services/tailscale.sh) echo tailscale ;;
       scripts/services/backup.sh | scripts/bin/server-backup | scripts/hooks/*) echo backup ;;
    esac
