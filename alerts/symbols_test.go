@@ -210,14 +210,15 @@ func TestSourceLiteralsMonochrome(t *testing.T) {
 }
 
 var (
-	preRe    = regexp.MustCompile(`(?s)<pre>(.*?)</pre>`)
-	codeRe   = regexp.MustCompile(`(?s)<code>([^<]*\n[^<]*)</code>`) // a table: multi-line code
-	tagRe2   = regexp.MustCompile(`<[^>]+>`)
-	chartRe  = regexp.MustCompile(`(?m)^<code>[^<]*</code>$`)
-	hhmmRe   = regexp.MustCompile(`\b\d{2}:\d{2}\b`)
-	zoneRe   = regexp.MustCompile(`^ ([A-Z]{2,5}|[+-]\d{2,4})\b`)
-	countRe  = regexp.MustCompile(`closes in \d+:\d{2}`)
-	desktopW = 50 // monospace characters in a Telegram Desktop message (msgMaxWidth 430 px)
+	preRe     = regexp.MustCompile(`(?s)<pre>(.*?)</pre>`)
+	codeRe    = regexp.MustCompile(`(?s)<code>([^<]*\n[^<]*)</code>`) // a table: multi-line code
+	tagRe2    = regexp.MustCompile(`<[^>]+>`)
+	chartRe   = regexp.MustCompile(`(?m)^<code>[^<]*</code>$`)
+	hhmmRe    = regexp.MustCompile(`\b\d{2}:\d{2}\b`)
+	zoneRe    = regexp.MustCompile(`^ ([A-Z]{2,5}|[+-]\d{2,4})\b`)
+	countRe   = regexp.MustCompile(`closes in \d+:\d{2}`)
+	toolErrRe = regexp.MustCompile(`(?m)^▲ .*$`)
+	desktopW  = 50 // monospace characters in a Telegram Desktop message (msgMaxWidth 430 px)
 )
 
 // Lines must fit a phone: ~40 proportional characters, 34 in tables.
@@ -271,16 +272,14 @@ func TestLinesFitAPhone(t *testing.T) {
 }
 
 // Times of day carry the server's zone ("20:32 UTC"): the reader may live
-// in another one. Log timestamps (with seconds) are left as they are.
+// in another one. Logs (<pre>) and tool errors ("▲ …") keep theirs.
 func TestTimesShowTheirZone(t *testing.T) {
 	times := 0
 	for name, text := range allMessages(t) {
-		text = countRe.ReplaceAllString(text, "")
+		text = countRe.ReplaceAllString(preRe.ReplaceAllString(text, ""), "")
+		text = toolErrRe.ReplaceAllString(text, "")
 		for _, m := range hhmmRe.FindAllStringIndex(text, -1) {
 			rest := text[m[1]:]
-			if strings.HasPrefix(rest, ":") {
-				continue
-			}
 			times++
 			if !zoneRe.MatchString(rest) {
 				t.Errorf("%s: %q has no zone:\n%s", name, text[m[0]:m[1]], text)
