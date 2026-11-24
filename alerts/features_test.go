@@ -176,8 +176,8 @@ func TestStartupMessage(t *testing.T) {
 		up   time.Duration
 		want string
 	}{
-		{alive{}, "b1", time.Hour, "● <b>Monitoring is on</b>"},
-		{alive{Boot: "b1", Last: last.Unix()}, "b1", time.Hour, "● <b>Monitoring is on</b>"},
+		{alive{}, "b1", time.Hour, "● <b>Monitoring is ON</b>"},
+		{alive{Boot: "b1", Last: last.Unix()}, "b1", time.Hour, "● <b>Monitoring is ON</b>"},
 		{alive{Boot: "b1", Last: last.Unix(), Stop: last.Unix() + 30}, "b2", 18 * time.Minute, "● <b>Server is back online</b>\n<code>down 1 min · rebooted</code>"},
 		{alive{Boot: "b1", Last: last.Unix()}, "b2", 8 * time.Minute, "▲ <b>Server restarted unexpectedly</b>\n<code>down ~12 min · power loss or crash</code>"},
 		{alive{Boot: "b1", Last: last.Add(-26 * time.Hour).Unix()}, "b2", 8 * time.Minute, "▲ <b>Server restarted unexpectedly</b>\n<code>down ~1 d 2 h · power loss or crash</code>"},
@@ -206,7 +206,7 @@ func TestHeartbeatAndCleanStop(t *testing.T) {
 		t.Fatalf("alive = %+v", a)
 	}
 	d.sendStartup(context.Background()) // same boot: plain start
-	if s := f.calls("sendMessage"); len(s) != 1 || !strings.Contains(s[0]["text"].(string), "Monitoring is on") {
+	if s := f.calls("sendMessage"); len(s) != 1 || !strings.Contains(s[0]["text"].(string), "Monitoring is ON") {
 		t.Errorf("startup: %v", s)
 	}
 	if a := loadStore(dir).st.Alive; a.Stop != 0 || a.Last == 100 {

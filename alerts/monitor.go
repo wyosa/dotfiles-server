@@ -375,12 +375,12 @@ func (d *daemon) logCheckError(name string, err error) {
 }
 
 // startupMessage explains the start from the last heartbeat: the same boot
-// (a service restart) or no history is just "Monitoring is on"; a new boot
+// (a service restart) or no history is just "Monitoring is ON"; a new boot
 // after a clean stop is a reboot, otherwise a crash or power loss. Downtime
 // runs from the last sign of life to the boot.
 func startupMessage(prev alive, boot string, now time.Time, up time.Duration) string {
 	if prev.Last == 0 || prev.Boot == "" || boot == "" || prev.Boot == boot {
-		return alert("●", "Monitoring is on")
+		return alert("●", "Monitoring is ON")
 	}
 	bootTime := now.Add(-up)
 	if prev.Stop != 0 && prev.Stop >= prev.Last {
