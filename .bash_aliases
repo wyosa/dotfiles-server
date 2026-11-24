@@ -26,7 +26,7 @@ apts() { apt search "$@"; }
 # Without the docker group (root without a password; DOCKER_GROUP=1 in
 # scripts/services/docker.sh adds it) docker goes through sudo. The aliases
 # below start with "docker", so they get sudo too.
-if [ "$EUID" -ne 0 ] && command -v docker >/dev/null && ! id -nG | grep -qw docker; then
+if [ "$EUID" -ne 0 ] && command -v docker >/dev/null && [[ " $(id -nG) " != *" docker "* ]]; then
    alias docker='sudo docker'
 fi
 alias dc='docker compose'

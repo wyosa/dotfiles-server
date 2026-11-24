@@ -17,7 +17,7 @@ done < <(git diff --cached --name-only --diff-filter=ACMR -z)
 is_shell() {
    case "$1" in
       *.sh | *.bash | .bashrc | .bash_aliases) return 0 ;;
-      scripts/bin/* | scripts/hooks/* | scripts/motd/* | .githooks/*) ;;
+      scripts/* | .githooks/*) ;;
       *) return 1 ;;
    esac
    head -n 1 "$tmp/$1" 2>/dev/null | grep -qE '^#!.*[/ ](ba|da)?sh([[:space:]]|$)'

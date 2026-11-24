@@ -46,12 +46,16 @@ step_for() {
    esac
 }
 
-# installed STEP — whether STEP was set up on this server (no sudo needed).
+# installed STEP — whether STEP was set up on this server: a file only that
+# step writes (readable without sudo). A package is not enough: Ubuntu ships
+# ufw, Docker may be installed by hand — re-applying would change them.
 installed() {
    case "$1" in
-      docker) command -v docker >/dev/null ;;
-      firewall) command -v ufw >/dev/null ;;
-      fail2ban) command -v fail2ban-client >/dev/null ;;
+      ssh) [ -f /etc/ssh/sshd_config.d/00-dotfiles-server.conf ] ;;
+      docker) grep -qs '"no-new-privileges"' /etc/docker/daemon.json ;;
+      firewall) grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf ;;
+      fail2ban) [ -f /etc/fail2ban/jail.d/99-dotfiles-server.local ] ;;
+      upgrades) [ -f /etc/needrestart/conf.d/dotfiles-server.conf ] || [ -f /etc/apt/apt.conf.d/51dotfiles-server-origins ] ;;
       alerts) [ -f /etc/systemd/system/server-alerts.service ] ;;
       tailscale) command -v tailscale >/dev/null ;;
       backup) [ -f /etc/systemd/system/server-backup.service ] ;;
@@ -184,7 +188,7 @@ cmd_status() {
 
 cmd_motd() {
    if [ -x "$MOTD" ]; then
-      exec "$MOTD"
+      exec sudo "$MOTD" # as at login: pam_motd runs it as root
    fi
    err "$MOTD is not installed (dfs install --only system)"
    exit 1

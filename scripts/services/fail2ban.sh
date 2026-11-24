@@ -38,7 +38,7 @@ apply() {
    if command -v tailscale >/dev/null; then
       ignore+=" 100.64.0.0/10 fd7a:115c:a1e0::/48"
    fi
-   if [[ ! "${F2B_IGNOREIP:-}" =~ ^[0-9A-Fa-f:./[:space:]]*$ ]]; then
+   if [[ ! "${F2B_IGNOREIP:-}" =~ ^[0-9A-Fa-f:./[:blank:]]*$ ]]; then
       err "Invalid F2B_IGNOREIP: $F2B_IGNOREIP (addresses or CIDRs, space-separated)"
       return 1
    fi
@@ -47,7 +47,8 @@ apply() {
    # aggressive: also counts probes that never try a password (key-only
    # servers see mostly those). bantime.increment: every repeat ban of an
    # address doubles, up to 4 weeks (fail2ban remembers bans in its database).
-   sudo tee "$JAIL_FILE" >/dev/null <<EOF
+   local changed=0
+   write_file 644 "$JAIL_FILE" <<EOF && changed=1
 [sshd]
 enabled  = true
 port     = $ports
@@ -65,9 +66,12 @@ EOF
 
    sudo fail2ban-client -t >/dev/null
    sudo systemctl enable fail2ban
-   sudo systemctl restart fail2ban
-   echo "⏳ Waiting for the sshd jail..."
-   wait_for_jail || true
+   # A restart only for a new jail file (bans survive it in fail2ban's database).
+   if [ "$changed" = 1 ] || ! systemctl is-active --quiet fail2ban; then
+      sudo systemctl restart fail2ban
+      echo "⏳ Waiting for the sshd jail..."
+      wait_for_jail || true
+   fi
 }
 
 verify() {

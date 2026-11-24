@@ -19,7 +19,7 @@ tasks:
       - task --list
 
   lint:
-    desc: 'bash -n, shellcheck, shfmt, gofmt, go vet — what CI runs'
+    desc: 'bash -n, shellcheck, shfmt, gofmt, go vet (CI also tests and runs smoke)'
     vars:
       SCRIPTS:
         sh: '{{.SHFMT}} -f scripts .githooks | sort | tr "\n" " "'

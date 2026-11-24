@@ -15,8 +15,12 @@ WAIT_MINUTES=120
 # Prints what is busy; fails when nothing is.
 busy() {
    local unit
-   for unit in server-backup.service server-backup-verify.service \
-      apt-daily.service apt-daily-upgrade.service; do
+   # A backup or its verify holds this lock, from a timer or started by hand.
+   if [ -e /run/server-backup.lock ] && ! flock -n /run/server-backup.lock true 2>/dev/null; then
+      echo "a backup"
+      return 0
+   fi
+   for unit in apt-daily.service apt-daily-upgrade.service; do
       if systemctl is-active --quiet "$unit"; then
          echo "$unit"
          return 0
@@ -46,10 +50,9 @@ done
 
 pkgs=$(sort -u "$FLAG.pkgs" 2>/dev/null | head -n 5 | paste -sd' ' -)
 echo "server-auto-reboot: rebooting${pkgs:+ for $pkgs}"
-# Telegram (scripts/services/alerts.sh); "send" covers an older bot binary.
+# Telegram (scripts/services/alerts.sh).
 if command -v server-alerts >/dev/null 2>&1; then
-   server-alerts event auto-reboot "pkgs=$pkgs" >/dev/null 2>&1 ||
-      server-alerts send "↯ Rebooting to finish updates${pkgs:+ ($pkgs)}" >/dev/null 2>&1 || true
+   server-alerts event auto-reboot "pkgs=$pkgs" >/dev/null 2>&1 || true
 fi
 wall "Automatic reboot in 1 minute to finish updates${pkgs:+ ($pkgs)}" 2>/dev/null || true
 sleep 60

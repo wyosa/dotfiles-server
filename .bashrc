@@ -98,7 +98,9 @@ __dfs_prompt() {
    PS1="\[\e[${PROMPT_COLOR}m\]\u@\h\[\e[00m\]:\[\e[01;34m\]\w\[\e[33m\]\$(parse_git_branch)\[\e[00m\]$extra\\\$ "
    return "$code"
 }
-PROMPT_COMMAND="__dfs_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+# Once: `source ~/.bashrc` again must not run the hook twice.
+[[ ${PROMPT_COMMAND-} == *__dfs_prompt* ]] ||
+   PROMPT_COMMAND="__dfs_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 
 # ── Aliases ────────────────────────────────────────────────
 if [ -f "$HOME/.bash_aliases" ]; then
@@ -116,7 +118,8 @@ fi
 
 # ── fzf: Ctrl-R history, Ctrl-T files, Alt-C directories ───
 if command -v fzf >/dev/null; then
-   __dfs_fd=$(command -v fd || command -v fdfind || true)
+   # type -P: a path, never the `alias fd=fdfind` from .bash_aliases.
+   __dfs_fd=$(type -P fd || type -P fdfind || true)
    if [ -n "$__dfs_fd" ]; then
       export FZF_DEFAULT_COMMAND="$__dfs_fd --type f --hidden --follow --exclude .git"
       export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"

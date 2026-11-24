@@ -61,6 +61,11 @@ configure_daemon() {
    echo ""
    echo "🔒 Published ports"
    echo "   Docker opens published ports in iptables itself — UFW does not filter them."
+   # Configured before: the default is what was chosen then (an answer typed
+   # at the prompt is not in server.env; --yes must not flip it).
+   if [ "$CONFIGURED" = 1 ] && ! jq -e "$LOCAL_PORTS_JQ" >/dev/null <<<"$current"; then
+      default=n
+   fi
    public=$(public_ports)
    if [ -n "$public" ] && ! jq -e "$LOCAL_PORTS_JQ" >/dev/null <<<"$current"; then
       default=n
@@ -71,7 +76,7 @@ configure_daemon() {
       echo "   unless their compose files publish 0.0.0.0:PORT:PORT."
    fi
    ask_yn DOCKER_LOCAL_PORTS "   Publish ports on 127.0.0.1 by default (-p 8080:80 → local only; public: -p 0.0.0.0:443:443)?" "$default"
-   # "ip" covers the default bridge, default-network-opts (Docker 24+)
+   # "ip" covers the default bridge; default-network-opts (Docker 24+) covers
    # every new network — including those docker compose creates.
    version=$(sudo docker version --format '{{.Server.Version}}' 2>/dev/null || echo 0)
    if [ "$DOCKER_LOCAL_PORTS" = 1 ] && ! dpkg --compare-versions "$version" ge 24; then
@@ -153,8 +158,11 @@ configure_daemon() {
 # Weekly cleanup of images and build cache unused for 7 days. Volumes and
 # stopped containers are never touched.
 setup_prune() {
+   local default=y
    echo ""
-   ask_yn DOCKER_PRUNE "   Weekly cleanup of unused images and build cache (older than 7 days)?" y
+   # Configured before without the timer: it was turned off.
+   [ "$CONFIGURED" = 1 ] && [ ! -f "$PRUNE_TIMER" ] && default=n
+   ask_yn DOCKER_PRUNE "   Weekly cleanup of unused images and build cache (older than 7 days)?" "$default"
    if [ "$DOCKER_PRUNE" != 1 ]; then
       if [ -f "$PRUNE_TIMER" ]; then
          sudo systemctl disable --now docker-prune.timer >/dev/null 2>&1 || true
@@ -215,6 +223,10 @@ apply() {
    fi
 
    sudo systemctl enable --now docker
+   # Whether this step ran here before (its daemon.json key), read before
+   # configure_daemon writes it: then defaults follow the current setup.
+   CONFIGURED=0
+   sudo grep -qs '"no-new-privileges"' "$DAEMON_JSON" && CONFIGURED=1
    setup_group
    configure_daemon
    setup_prune

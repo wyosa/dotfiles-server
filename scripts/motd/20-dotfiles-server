@@ -78,7 +78,7 @@ if [ ! -f "$UPDATES_CACHE" ] || [ -n "$(find "$UPDATES_CACHE" -mmin +60 2>/dev/n
    sim=$(timeout 10 apt-get -s -o Debug::NoLocking=1 upgrade 2>/dev/null | grep '^Inst ')
    all=$(printf '%s' "$sim" | grep -c .)
    sec=$(printf '%s' "$sim" | grep -ci 'securi')
-   echo "$all $sec" >"$UPDATES_CACHE" 2>/dev/null
+   { echo "$all $sec" >"$UPDATES_CACHE"; } 2>/dev/null
 fi
 read -r all sec 2>/dev/null <"$UPDATES_CACHE"
 if [ "${all:-0}" -gt 0 ]; then

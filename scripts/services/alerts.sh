@@ -27,11 +27,17 @@ current() {
 # Token-only bot calls; never read the root-only config.
 bot() { TG_BOT_TOKEN="$token" "$BIN" "$@" -config /dev/null; }
 
-# source_version names the source in alerts/: a hash of what goes into the
-# binary (go.mod and the non-test .go files). The binary carries it, so an
-# unchanged source is not built again.
+# source_version names what the binary is built from: the Go package (with
+# its Debian revision: a Go security update rebuilds the bot) and alerts/
+# (go.mod and the non-test .go files). The binary carries it, so the same
+# source is not built twice.
 source_version() {
    (
+      if command -v go >/dev/null; then
+         go=$(readlink -f "$(command -v go)")
+         pkg=$(dpkg -S "$go" 2>/dev/null | cut -d: -f1)
+         echo "$(go env GOVERSION) ${pkg:+$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null)}"
+      fi
       cd "$SRC_DIR"
       find . -maxdepth 1 \( -name go.mod -o -name '*.go' \) ! -name '*_test.go' -print0 |
          LC_ALL=C sort -z | xargs -0 cat
@@ -40,19 +46,20 @@ source_version() {
 
 # The bot is built from the source that dfs update pulled (signed commits
 # only, docs/dfs.md) with Debian's or Ubuntu's Go, not downloaded.
+# Sets changed=1 when it builds.
 install_binary() {
    local version out
-   # ps for /top, journalctl for /logs — minimal images may lack procps.
-   apt_install procps
+   # ps (procps) for /top; Go to build.
+   apt_install procps golang-go
    version=$(source_version)
    if [ "$("$BIN" version 2>/dev/null || true)" = "$version" ]; then
       echo "   ✅ server-alerts $version is built from this source"
       return 0
    fi
-   command -v go >/dev/null || apt_install golang-go
    echo "   🔨 Building server-alerts $version with $(go env GOVERSION)..."
    out=$(mktemp -d)
-   if ! (cd "$SRC_DIR" && CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
+   # GOPROXY=off: the bot uses the standard library only, nothing is fetched.
+   if ! (cd "$SRC_DIR" && CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-buildvcs=false GOPROXY=off \
       go build -trimpath -ldflags="-s -w -X main.version=$version" -o "$out/server-alerts" .); then
       rm -rf "$out"
       err "Building server-alerts failed"
@@ -60,6 +67,7 @@ install_binary() {
    fi
    sudo install -m 755 "$out/server-alerts" "$BIN"
    rm -rf "$out"
+   changed=1
 }
 
 ask_token() {
@@ -149,10 +157,12 @@ keep() {
 # Go durations as the bot parses them (2m, 90s, 1h30m), or 0/off.
 valid_duration() { [[ "$1" =~ ^(0|off|([0-9]+(ms|s|m|h))+)$ ]]; }
 
+# Returns 1 when the config was already like this.
 write_config() {
-   local tmp
-   tmp=$(mktemp)
-   cat >"$tmp" <<EOF
+   local api
+   api=$(keep TG_API_URL "")
+   sudo install -d -m 700 "$CONF_DIR"
+   write_file 600 "$CONF" <<EOF
 # Managed by dotfiles-server (scripts/services/alerts.sh)
 TG_BOT_TOKEN=$token
 TG_CHAT_ID=$chat
@@ -173,29 +183,24 @@ HC_PING_URL=$HC_PING_URL
 ALERT_BACKUP_AGE=$(keep ALERT_BACKUP_AGE 26h)
 ALERT_DOTFILES_UPDATES=$(keep ALERT_DOTFILES_UPDATES 1)
 DFS_REPO=$DFS_ROOT
+${api:+TG_API_URL=$api}
 EOF
-   # Self-hosted Bot API server (https://github.com/tdlib/telegram-bot-api)
-   if [ -n "$(keep TG_API_URL "")" ]; then
-      echo "TG_API_URL=$(keep TG_API_URL "")" >>"$tmp"
-   fi
-   sudo install -d -m 700 "$CONF_DIR"
-   sudo install -m 600 -o root -g root "$tmp" "$CONF"
-   rm -f "$tmp"
 }
 
 # fail2ban calls the bot on every ban (opt-in: noisy on public servers).
 setup_fail2ban_hook() {
+   local hook=0
    if [ "$ALERT_FAIL2BAN" = 1 ] && command -v fail2ban-client >/dev/null; then
-      sudo tee "$F2B_ACTION" >/dev/null <<EOF
+      write_file 644 "$F2B_ACTION" <<EOF && hook=1
 # Managed by dotfiles-server (scripts/services/alerts.sh)
 [Definition]
 # restored bans after a fail2ban restart are not news
 norestored = 1
-# in the background: send may wait up to a minute when the network is down
+# in the background: the event may wait up to a minute when the network is down
 actionban = $BIN event ban ip=<ip> jail=<name> failures=<failures> >/dev/null 2>&1 &
 actionunban =
 EOF
-      sudo tee "$F2B_JAIL" >/dev/null <<'EOF'
+      write_file 644 "$F2B_JAIL" <<'EOF' && hook=1
 # Managed by dotfiles-server (scripts/services/alerts.sh)
 [sshd]
 action = %(action_)s
@@ -203,9 +208,9 @@ action = %(action_)s
 EOF
    elif sudo test -f "$F2B_JAIL"; then
       sudo rm -f "$F2B_JAIL" "$F2B_ACTION"
-   else
-      return 0
+      hook=1
    fi
+   [ "$hook" = 1 ] || return 0
    sudo fail2ban-client -t >/dev/null
    # A reload does not add/remove actions of a running jail; bans survive
    # the restart (fail2ban keeps them in its database).
@@ -223,8 +228,10 @@ fail2ban_actions() {
 }
 
 apply() {
-   local token chat bot_name
+   local token chat bot_name old_token old_chat changed=0
    echo "🔔 Telegram alerts"
+   old_token=$(current TG_BOT_TOKEN)
+   old_chat=$(current TG_CHAT_ID)
    install_binary
 
    ask_token
@@ -282,24 +289,36 @@ apply() {
       return 1
    fi
 
-   write_config
-   sudo install -m 644 "$SRC_DIR/server-alerts.service" "$UNIT"
+   write_config && changed=1
+   write_file 644 "$UNIT" <"$SRC_DIR/server-alerts.service" && changed=1
    # Report unattended-upgrades results after every run.
    sudo install -d -m 755 "$(dirname "$APT_DROPIN")"
    # LANGUAGE=C: unattended-upgrades translates its log, upgrades-report reads English.
-   printf '# Managed by dotfiles-server\n[Service]\nEnvironment=LANGUAGE=C\nExecStopPost=-%s upgrades-report\n' "$BIN" |
-      sudo tee "$APT_DROPIN" >/dev/null
+   write_file 644 "$APT_DROPIN" <<EOF && changed=1
+# Managed by dotfiles-server
+[Service]
+Environment=LANGUAGE=C
+ExecStopPost=-$BIN upgrades-report
+EOF
    sudo systemctl daemon-reload
    sudo systemctl enable server-alerts >/dev/null 2>&1
-   sudo systemctl restart server-alerts
+   if [ "$changed" = 1 ] || ! systemctl is-active --quiet server-alerts; then
+      sudo systemctl restart server-alerts
+   fi
    setup_fail2ban_hook
 
-   sudo "$BIN" send "✓ Alerts configured — open the panel: /start"
-   echo "   📨 Test message sent"
+   # A new bot or chat: show that it works (the bot also says it started).
+   if [ "$token" != "$old_token" ] || [ "$chat" != "$old_chat" ]; then
+      if sudo "$BIN" send "✓ Alerts configured — open the panel: /start" >/dev/null; then
+         echo "   📨 Test message sent"
+      else
+         warn "The test message was not sent — check the token and the chat"
+      fi
+   fi
 }
 
 verify() {
-   local mode built
+   local mode built me
    section "🔍 Telegram alerts"
    if [ "$DFS_MODE" = check ] && ! sudo test -f "$CONF"; then
       info "Alerts are not configured — skipped (bash scripts/services/alerts.sh)"
@@ -328,8 +347,8 @@ verify() {
       fail "server-alerts.service is NOT active/enabled (journalctl -u server-alerts)"
    fi
 
-   if sudo "$BIN" whoami >/dev/null 2>&1; then
-      pass "bot token is valid ($(sudo "$BIN" whoami))"
+   if me=$(sudo "$BIN" whoami 2>/dev/null); then
+      pass "bot token is valid ($me)"
    else
       fail "bot token check failed (sudo $BIN whoami)"
    fi
@@ -346,7 +365,7 @@ verify() {
       info "no healthchecks.io heartbeat (HC_PING_URL) — nobody is told when the server is down"
    fi
 
-   if [ "$(current ALERT_FAIL2BAN)" = 1 ]; then
+   if [ "$(current ALERT_FAIL2BAN)" = 1 ] && command -v fail2ban-client >/dev/null; then
       if fail2ban_actions | grep -qw 'server-alerts'; then
          pass "fail2ban ban alerts are active in the sshd jail"
       else

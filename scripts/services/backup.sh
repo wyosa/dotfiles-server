@@ -4,9 +4,9 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
-# Daily restic backups. Settings: RESTIC_REPOSITORY, RESTIC_PASSWORD,
-# BACKUP_PATHS, BACKUP_TIME, BACKUP_KEEP_{DAILY,WEEKLY,MONTHLY}
-# (+ AWS_* for s3:, B2_* for b2: repositories).
+# Daily restic backups. Settings: the backup section of server.env.example
+# (RESTIC_REPOSITORY, RESTIC_PASSWORD, BACKUP_* and HC_BACKUP_URL; AWS_* for
+# s3:, B2_* for b2: repositories).
 
 CONF_DIR=/etc/restic
 CONF="$CONF_DIR/env"
@@ -20,10 +20,12 @@ VERIFY_TIMER=/etc/systemd/system/server-backup-verify.timer
 DB_HOOK="$HOOKS/10-docker-databases"
 STAMP=/var/lib/server-backup/last-success
 
+# current KEY — KEY in /etc/restic/env ("" when the file doesn't set it,
+# whatever this shell has).
 current() {
    sudo test -f "$CONF" || return 0
    (
-      set +u
+      unset "$1"
       . /dev/stdin
       printf '%s' "${!1:-}"
    ) < <(sudo cat "$CONF")
@@ -277,7 +279,8 @@ apply() {
       return 1
    fi
 
-   candidate=$(umask 077 && mktemp)
+   candidate=$(mktemp) # 0600; holds the password: removed on any exit
+   trap 'rm -f "$candidate"' EXIT
    render_config >"$candidate"
    if ! repo=$(probe_repository "$candidate"); then
       rm -f "$candidate"
@@ -341,6 +344,12 @@ verify() {
       fail "restic is not installed"
    fi
 
+   if cmp -s "$WRAPPER" "$DFS_ROOT/scripts/bin/server-backup"; then
+      pass "$WRAPPER matches the repository"
+   else
+      fail "$WRAPPER differs from scripts/bin/server-backup (re-run: bash scripts/services/backup.sh)"
+   fi
+
    mode=$(sudo stat -c '%a' "$CONF" 2>/dev/null || true)
    if [ "$mode" = 600 ]; then
       pass "$CONF (mode 600)"
@@ -355,7 +364,7 @@ verify() {
    fi
 
    if sudo "$WRAPPER" cat config >/dev/null 2>&1; then
-      pass "repository is reachable: $(current RESTIC_REPOSITORY)"
+      pass "repository is reachable: $(masked "$(current RESTIC_REPOSITORY)")"
    else
       fail "repository is not reachable (sudo server-backup snapshots)"
    fi

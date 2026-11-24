@@ -30,12 +30,10 @@ set -a
 . "$CONF"
 set +a
 
-# Telegram alert via the bot (scripts/services/alerts.sh), if installed;
-# "send" covers a bot binary older than this script.
+# Telegram alert via the bot (scripts/services/alerts.sh), if installed.
 notify_failure() {
    command -v server-alerts >/dev/null 2>&1 || return 0
-   server-alerts event backup-failed "detail=$1" >/dev/null 2>&1 ||
-      server-alerts send "✗ Backup failed — journalctl -u server-backup" >/dev/null 2>&1 || true
+   server-alerts event backup-failed "detail=$1" >/dev/null 2>&1 || true
 }
 
 # Dead man's switch (healthchecks.io): /start, success, /fail. When pings

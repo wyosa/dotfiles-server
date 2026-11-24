@@ -5,7 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/../lib/common.sh"
 
 # Tailscale VPN; optionally closes the public SSH port so SSH is reachable
-# only through the tailnet. Settings: TS_AUTHKEY, TS_SSH_ONLY=1|0.
+# only through the tailnet. Settings: TS_AUTHKEY, TS_SSH_ONLY=1|0,
+# TS_SSH_PUBLIC=1 (server.env.example).
 
 KEYRING=/usr/share/keyrings/tailscale-archive-keyring.gpg
 SOURCES=/etc/apt/sources.list.d/tailscale.list
@@ -36,7 +37,8 @@ login() {
    ask_secret TS_AUTHKEY "   Auth key (https://login.tailscale.com/admin/settings/keys; Enter to log in via URL)"
    if [ -n "$TS_AUTHKEY" ]; then
       # Via a file: an argument would show up in ps and in sudo's log.
-      keyfile=$(umask 077 && mktemp)
+      keyfile=$(mktemp) # 0600; removed on any exit
+      trap 'rm -f "$keyfile"' EXIT
       printf '%s' "$TS_AUTHKEY" >"$keyfile"
       if ! sudo tailscale up --auth-key="file:$keyfile"; then
          rm -f "$keyfile"
@@ -64,7 +66,7 @@ session_via_tailscale() {
 }
 
 restrict_ssh() {
-   local ports port
+   local ports num
    if ! ufw_active; then
       warn "UFW is not active — run the firewall step first; SSH stays public"
       return 0

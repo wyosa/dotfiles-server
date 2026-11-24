@@ -158,11 +158,12 @@ setup_tmux_auto() {
    echo ""
    grep -q '^DFS_TMUX_AUTO=1' "$BASHRC_LOCAL" 2>/dev/null && current=y
    ask_yn TMUX_AUTO "   Open tmux on every SSH login (detach = log out)?" "$current"
-   if [ -f "$BASHRC_LOCAL" ]; then
+   if [ "$TMUX_AUTO" = 1 ] && [ "$current" = n ]; then
+      echo 'DFS_TMUX_AUTO=1  # tmux on SSH login (scripts/dotfiles.sh)' >>"$BASHRC_LOCAL"
+   elif [ "$TMUX_AUTO" != 1 ] && [ "$current" = y ]; then
       sed -i '/^DFS_TMUX_AUTO=/d' "$BASHRC_LOCAL"
    fi
    if [ "$TMUX_AUTO" = 1 ]; then
-      echo 'DFS_TMUX_AUTO=1  # tmux on SSH login (scripts/dotfiles.sh)' >>"$BASHRC_LOCAL"
       echo "   🪟 tmux session \"main\" opens on SSH login"
    fi
 }

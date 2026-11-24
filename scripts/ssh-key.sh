@@ -122,7 +122,7 @@ list_keys() {
       found=1
       name=${key##*/id_ed25519_}
       name=${name%.pub}
-      alias=$(awk -v m="# >>> $MARK: $name" '$0 == m {getline; print $2; exit}' "$SSH_CONFIG" 2>/dev/null)
+      alias=$(awk -v m="# >>> $MARK: $name" '$0 == m {getline; print $2; exit}' "$SSH_CONFIG" 2>/dev/null || true)
       printf '  %-20s %s\n' "$name" "${alias:+ssh/git host: $alias}"
    done
    [ "$found" = 1 ] || echo "  no keys yet — bash scripts/ssh-key.sh github"
@@ -238,7 +238,7 @@ write_ssh_config() {
 }
 
 show_key() {
-   local pub=$1 host=$2 page=$3 how key
+   local pub=$1 page=$2 how key
    key=$(cat "$pub")
    section "🔑 Public key — ${pub/#$HOME/\~}"
    echo "$key"
@@ -281,7 +281,7 @@ test_service() {
 }
 
 main() {
-   local name="" host="" port="" user="" no_pass=0 key alias page kind default
+   local name="" host="" port="" user="" no_pass=0 key alias page kind default answer
    while [ $# -gt 0 ]; do
       case "$1" in
          --host)
@@ -356,13 +356,12 @@ main() {
    kind=$(service_kind "$name" "$host")
 
    # Self-hosted Gitea/GitLab often listen on another port (2222 in Docker).
-   if [ -z "$port" ] && [ -n "$host" ] && self_hostable "$kind" && ! public_host "$host" &&
-      [ "$NONINTERACTIVE" != 1 ]; then
-      read -rp "SSH port on $host [$(self_hosted_port "$kind")]: " port || port=""
-      port=${port:-$(self_hosted_port "$kind")}
-   fi
    if [ -z "$port" ] && [ -n "$host" ] && self_hostable "$kind" && ! public_host "$host"; then
       port=$(self_hosted_port "$kind")
+      if [ "$NONINTERACTIVE" != 1 ]; then
+         read -rp "SSH port on $host [$port]: " answer || answer=""
+         port=${answer:-$port}
+      fi
    fi
    port=${port:-22}
    if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
@@ -406,7 +405,7 @@ main() {
       page=$(service_page "$kind" "$host")
    fi
 
-   show_key "$key.pub" "$host" "$page"
+   show_key "$key.pub" "$page"
    case "$kind" in
       github | gitlab | gitea)
          # A key on a server is as safe as the server: if it is taken over,

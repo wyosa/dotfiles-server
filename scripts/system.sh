@@ -289,16 +289,18 @@ setup_hardening() {
 
 # ── Journald ───────────────────────────────────────────────
 setup_journald() {
-   local max=${JOURNAL_MAX_USE:-500M}
+   local max=${JOURNAL_MAX_USE:-500M} conf
    echo "📜 Journald size limit"
    if [[ ! "$max" =~ ^[0-9]+[KMG]$ ]]; then
       err "Invalid JOURNAL_MAX_USE: $max (e.g. 500M, 1G)"
       return 1
    fi
-   sudo install -d -m 755 /etc/systemd/journald.conf.d
-   printf '# Managed by dotfiles-server\n[Journal]\nSystemMaxUse=%s\n' "$max" |
-      sudo tee "$JOURNALD_FILE" >/dev/null
-   sudo systemctl restart systemd-journald
+   conf=$(printf '# Managed by dotfiles-server\n[Journal]\nSystemMaxUse=%s' "$max")
+   if [ "$(cat "$JOURNALD_FILE" 2>/dev/null)" != "$conf" ]; then
+      sudo install -d -m 755 /etc/systemd/journald.conf.d
+      printf '%s\n' "$conf" | sudo tee "$JOURNALD_FILE" >/dev/null
+      sudo systemctl restart systemd-journald
+   fi
    echo "   ✅ SystemMaxUse=$max"
 }
 
@@ -323,7 +325,7 @@ setup_motd() {
    done
    # Debian's static license text; the original stays in /etc/motd.orig.
    if [ -s /etc/motd ] && grep -q 'free software' /etc/motd; then
-      sudo cp -n /etc/motd /etc/motd.orig
+      [ -e /etc/motd.orig ] || sudo cp /etc/motd /etc/motd.orig
       sudo truncate -s 0 /etc/motd
    fi
    # Ubuntu fetches MOTD news (ads) in the background.

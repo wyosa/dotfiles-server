@@ -16,8 +16,11 @@ NEEDRESTART_CONF=/etc/needrestart/conf.d/dotfiles-server.conf
 # and Tailscale advisories would never be patched. live-restore (docker
 # step) keeps containers running while dockerd is upgraded.
 setup_extra_origins() {
+   local default=y
    echo ""
-   ask_yn UPGRADES_EXTRA_REPOS "   Also install Docker and Tailscale updates automatically?" y
+   # Configured before (needrestart's file) without the origins: turned off.
+   [ -f "$NEEDRESTART_CONF" ] && [ ! -f "$ORIGINS_FILE" ] && default=n
+   ask_yn UPGRADES_EXTRA_REPOS "   Also install Docker and Tailscale updates automatically?" "$default"
    if [ "$UPGRADES_EXTRA_REPOS" != 1 ]; then
       sudo rm -f "$ORIGINS_FILE"
       echo "   ⏭️  Docker and Tailscale: manual updates"
@@ -122,8 +125,7 @@ EOF
    # Some images ship the apt timers disabled or masked.
    sudo systemctl unmask apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
    sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
-   sudo systemctl enable unattended-upgrades
-   sudo systemctl restart unattended-upgrades
+   sudo systemctl enable --now unattended-upgrades
 
    setup_auto_reboot
 }

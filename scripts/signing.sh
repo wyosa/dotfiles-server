@@ -17,6 +17,14 @@ key=${key/#\~/$HOME}
    echo "signing: $key not found — pass the public key: task signing KEY=~/.ssh/other.pub" >&2
    exit 1
 }
+# .allowed_signers is committed: never a private key in it.
+case $(awk '{print $1; exit}' "$key") in
+   ssh-* | ecdsa-* | sk-*) ;;
+   *)
+      echo "signing: $key is not an SSH public key (the .pub file)" >&2
+      exit 1
+      ;;
+esac
 # The principal only names the key in .allowed_signers: the email if git
 # has one, else the user name (no spaces allowed).
 principal=$(git config user.email || true)

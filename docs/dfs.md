@@ -7,7 +7,8 @@ curl -fsSL https://raw.githubusercontent.com/wyosa/dotfiles-server/main/scripts/
 curl -fsSL …/bootstrap.sh | bash -s -- --all --yes     # arguments go to install.sh
 ```
 
-Installs git, clones to `~/.dotfiles-server` (or pulls), starts
+Installs git, clones to `~/.dotfiles-server` (an existing clone is left as
+it is: `dfs update` updates it), starts
 `install.sh`. Piping a script into bash trusts this repository as it is
 today; read it first if that matters (`curl … -o bootstrap.sh`).
 

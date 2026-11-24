@@ -16,7 +16,8 @@ admin_key_owners() {
    files=$(sudo /usr/sbin/sshd -T 2>/dev/null | awk '$1 == "authorizedkeysfile" {$1 = ""; print}')
    [ -n "$files" ] || files=".ssh/authorized_keys .ssh/authorized_keys2"
    for user in root "$(id -un)" ${SUDO_USER:-} $(getent group sudo admin wheel | cut -d: -f4 | tr ',' ' '); do
-      home=$(getent passwd "$user" | cut -d: -f6) || continue
+      home=$(getent passwd "$user" | cut -d: -f6)
+      [ -n "$home" ] || continue
       keys=0
       for file in $files; do
          file=${file//%h/$home}
@@ -117,8 +118,41 @@ root_login_line() {
    echo "PermitRootLogin prohibit-password"
 }
 
+# The managed sshd_config.d file for root_line, key_only and
+# SSH_TCP_FORWARDING (SSH_AGENT_FORWARDING too).
+managed_config() {
+   echo "# Managed by dotfiles-server (scripts/services/sshd.sh)."
+   echo "# Loaded first: OpenSSH keeps the first value it sees."
+   echo "PubkeyAuthentication yes"
+   # 6 (OpenSSH's default): agents with several keys need the tries.
+   echo "MaxAuthTries 6"
+   echo "LoginGraceTime 30"
+   echo "X11Forwarding no"
+   echo "PermitTunnel no"
+   # A forwarded agent lets root here use your local keys while you are
+   # logged in (SSH_AGENT_FORWARDING=1 allows it).
+   if [ "${SSH_AGENT_FORWARDING:-0}" != 1 ]; then
+      echo "AllowAgentForwarding no"
+   fi
+   # local: -L/-D tunnels (127.0.0.1-only Docker ports, VS Code Remote)
+   # work, -R can't publish ports from here (SSH_TCP_FORWARDING).
+   echo "AllowTcpForwarding $SSH_TCP_FORWARDING"
+   # Drop dead connections after ~10 minutes.
+   echo "ClientAliveInterval 300"
+   echo "ClientAliveCountMax 2"
+   # No distribution and patch level in the greeting.
+   echo "DebianBanner no"
+   if [ -n "$root_line" ]; then
+      echo "$root_line"
+   fi
+   if [ -n "$key_only" ]; then
+      echo "# Keys only (SSH_KEY_ONLY=1)"
+      echo "$key_only"
+   fi
+}
+
 apply() {
-   local backup_dir temp_config effective ports root_line key_only=""
+   local backup_dir temp_config effective ports root_line key_only="" managed main
 
    info "Configuring SSH..."
    if [ ! -x /usr/sbin/sshd ]; then
@@ -145,6 +179,25 @@ apply() {
          ;;
    esac
 
+   managed=$(managed_config)
+   # OpenSSH uses the first value; keep this include before existing directives.
+   main=$(
+      printf 'Include %s\n' "$MANAGED_CONFIG"
+      sudo sed "\|^Include $MANAGED_CONFIG\$|d" "$MAIN_CONFIG"
+   )
+   # Nothing to change: no backup, no reload (a step run twice changes nothing).
+   if printf '%s\n' "$managed" | sudo cmp -s - "$MANAGED_CONFIG" 2>/dev/null &&
+      printf '%s\n' "$main" | sudo cmp -s - "$MAIN_CONFIG"; then
+      ports=$(ssh_ports)
+      if ufw_active; then
+         # shellcheck disable=SC2086  # one port per word
+         ufw_allow_ssh $ports
+      fi
+      sudo systemctl enable ssh
+      echo "   ✅ SSH config is up to date"
+      return 0
+   fi
+
    backup_dir=$(sudo mktemp -d /etc/ssh/dotfiles-backup.XXXXXX)
    temp_config=$(mktemp)
    sudo cp -p "$MAIN_CONFIG" "$backup_dir/sshd_config"
@@ -157,43 +210,9 @@ apply() {
    trap "rollback '$backup_dir' '$temp_config'" EXIT
 
    sudo install -d -m 755 /etc/ssh/sshd_config.d
-   {
-      echo "# Managed by dotfiles-server (scripts/services/sshd.sh)."
-      echo "# Loaded first: OpenSSH keeps the first value it sees."
-      echo "PubkeyAuthentication yes"
-      # 6 (OpenSSH's default): agents with several keys need the tries.
-      echo "MaxAuthTries 6"
-      echo "LoginGraceTime 30"
-      echo "X11Forwarding no"
-      echo "PermitTunnel no"
-      # A forwarded agent lets root here use your local keys while you are
-      # logged in (SSH_AGENT_FORWARDING=1 allows it).
-      if [ "${SSH_AGENT_FORWARDING:-0}" != 1 ]; then
-         echo "AllowAgentForwarding no"
-      fi
-      # local: -L/-D tunnels (127.0.0.1-only Docker ports, VS Code Remote)
-      # work, -R can't publish ports from here (SSH_TCP_FORWARDING).
-      echo "AllowTcpForwarding $SSH_TCP_FORWARDING"
-      # Drop dead connections after ~10 minutes.
-      echo "ClientAliveInterval 300"
-      echo "ClientAliveCountMax 2"
-      # No distribution and patch level in the greeting.
-      echo "DebianBanner no"
-      if [ -n "$root_line" ]; then
-         echo "$root_line"
-      fi
-      if [ -n "$key_only" ]; then
-         echo "# Keys only (SSH_KEY_ONLY=1)"
-         echo "$key_only"
-      fi
-   } | sudo tee "$MANAGED_CONFIG" >/dev/null
+   printf '%s\n' "$managed" | sudo tee "$MANAGED_CONFIG" >/dev/null
    sudo chmod 644 "$MANAGED_CONFIG"
-
-   # OpenSSH uses the first value; keep this include before existing directives.
-   {
-      printf 'Include %s\n' "$MANAGED_CONFIG"
-      sudo sed "\|^Include $MANAGED_CONFIG\$|d" "$MAIN_CONFIG"
-   } >"$temp_config"
+   printf '%s\n' "$main" >"$temp_config"
    sudo install -m 600 "$temp_config" "$MAIN_CONFIG"
    sshd_prepare
    sudo /usr/sbin/sshd -t
@@ -261,6 +280,8 @@ rollback() {
       else
          sudo rm -f "$MANAGED_CONFIG"
       fi
+      # If the reload was what failed, sshd may be down: start it again.
+      sudo systemctl restart ssh 2>/dev/null || true
       err "SSH configuration restored from $backup_dir"
    fi
 }

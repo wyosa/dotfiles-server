@@ -187,6 +187,9 @@ nnoremap <silent> \ :Lexplore<CR>
 " ── Autocommands ───────────────────────────────────────────
 augroup dfs_vimrc
    autocmd!
+   " server.env, hosts/*.env hold tokens: no undo file that outlives deleting
+   " them (nor backup or swap copies).
+   autocmd BufReadPre,BufNewFile *.env setlocal noundofile nobackup nowritebackup noswapfile
    " Briefly highlight yanked text.
    if exists('##TextYankPost')
       autocmd TextYankPost * call s:YankHighlight()

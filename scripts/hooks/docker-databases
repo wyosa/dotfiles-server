@@ -28,7 +28,7 @@ dump() {
    local name=$1 ext=$2 tmp
    shift 2
    tmp="$DIR/.$name.$ext.tmp"
-   if "$@" | gzip -c >"$tmp" && [ -s "$tmp" ]; then
+   if "$@" | gzip -c >"$tmp" && [ -n "$(gzip -dc "$tmp" | head -c 1)" ]; then
       mv "$tmp" "$DIR/$name.$ext"
       echo "docker-databases: $name → $DIR/$name.$ext ($(du -h "$DIR/$name.$ext" | cut -f1))"
    else

@@ -82,7 +82,7 @@ warn_secrets() {
    local file="${DFS_CONFIG:-$DFS_ROOT/server.env}" key found=()
    [ -f "$file" ] || return 0
    for key in TG_BOT_TOKEN RESTIC_PASSWORD AWS_SECRET_ACCESS_KEY B2_ACCOUNT_KEY TS_AUTHKEY; do
-      if grep -qE "^[[:space:]]*(export[[:space:]]+)?$key=[^[:space:]#]" "$file"; then
+      if grep -qE "^[[:space:]]*(export[[:space:]]+)?$key=([^[:space:]#\"']|\"[^\"]|'[^'])" "$file"; then
          found+=("$key")
       fi
    done
@@ -93,15 +93,18 @@ warn_secrets() {
    echo "   if you deploy): re-runs keep the stored values."
 }
 
+# expand_steps "docker,security" — the steps of a --only list, one per line.
 expand_steps() {
-   local item
-   for item in ${1//,/ }; do
+   local item items
+   IFS=, read -ra items <<<"$1"
+   for item in "${items[@]}"; do
       case "$item" in
+         "") ;; # "a,,b" or a trailing comma
          all) printf '%s\n' "${FULL_STEPS[@]}" ;;
          security) printf '%s\n' "${SECURITY_STEPS[@]}" ;;
          *)
             if ! step_script "$item" >/dev/null; then
-               err "Unknown step: $item (see --list)" >&2
+               err "Unknown step: $item (see --list)"
                return 1
             fi
             echo "$item"
@@ -119,7 +122,7 @@ show_menu() {
    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
    echo "  1) 📁 Dotfiles"
    echo "  2) 📦 Base packages"
-   echo "  3) ⚙️  System (timezone, hostname, swap, locale, NTP, journald)"
+   echo "  3) ⚙️  System (timezone, hostname, swap, locale, NTP, sysctl, journald, MOTD)"
    echo "  4) 🐳 Docker"
    echo "  5) 🔑 SSH server"
    echo "  6) 🧱 Firewall (UFW)"
@@ -189,8 +192,8 @@ while [ $# -gt 0 ]; do
       --check) mode=check ;;
       -y | --yes) NONINTERACTIVE=1 ;;
       --config)
-         [ -n "${2:-}" ] || {
-            err "--config needs a file"
+         [ -f "${2:-}" ] || {
+            err "--config needs an existing file: ${2:-}"
             exit 2
          }
          DFS_CONFIG=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
@@ -229,7 +232,6 @@ fi
 DFS_RUN_DIR=$(mktemp -d)
 trap 'rm -rf "$DFS_RUN_DIR"' EXIT
 export DFS_APT_STAMP="$DFS_RUN_DIR/apt-updated"
-export NONINTERACTIVE
 
 case "$mode" in
    menu)
@@ -239,20 +241,20 @@ case "$mode" in
       fi
       menu
       ;;
-   install)
-      expand_steps "$only" >/dev/null || exit 2
-      mapfile -t selected < <(expand_steps "$only")
-      [ ${#selected[@]} -gt 0 ] || exit 2
-      run_steps "${selected[@]}"
-      ;;
-   check)
+   install | check)
+      selected=("${STEPS[@]}") # --check alone: every step
       if [ -n "$only" ]; then
-         expand_steps "$only" >/dev/null || exit 2
-         mapfile -t selected < <(expand_steps "$only")
-         [ ${#selected[@]} -gt 0 ] || exit 2
-      else
-         selected=("${STEPS[@]}")
+         list=$(expand_steps "$only") || exit 2
+         [ -n "$list" ] || {
+            err "--only: no steps given"
+            exit 2
+         }
+         mapfile -t selected <<<"$list"
       fi
-      run_steps --check "${selected[@]}"
+      if [ "$mode" = check ]; then
+         run_steps --check "${selected[@]}"
+      else
+         run_steps "${selected[@]}"
+      fi
       ;;
 esac

@@ -142,20 +142,24 @@ load_config() {
    done <"$file"
 }
 
+# masked VALUE — VALUE for the screen (and cloud-init's log): the password
+# of a user:pass@ URL (restic rest-server, S3 endpoints) is hidden.
+masked() { printf '%s' "$1" | sed -E 's#(://[^/:@]*):[^/@]*@#\1:***@#'; }
+
 # ask VAR "Question" [default]
 # Keeps a value that is already set (environment / server.env), uses the
 # default in non-interactive mode, otherwise prompts.
 ask() {
    local __var=$1 __question=$2 __default=${3:-} __answer
    if [ -n "${!__var+x}" ]; then
-      echo "$__question: ${!__var} (from config)"
+      echo "$__question: $(masked "${!__var}") (from config)"
       return 0
    fi
    if [ "$NONINTERACTIVE" = 1 ]; then
       printf -v "$__var" '%s' "$__default"
       return 0
    fi
-   read -rp "$__question${__default:+ [$__default]}: " __answer || __answer=""
+   read -rp "$__question${__default:+ [$(masked "$__default")]}: " __answer || __answer=""
    printf -v "$__var" '%s' "${__answer:-$__default}"
 }
 
@@ -219,6 +223,29 @@ run_main() {
    fi
    apply
    verify
+}
+
+# ── Files ──────────────────────────────────────────────────
+# write_file MODE DEST <content — puts stdin into DEST (root:root, MODE)
+# unless DEST already is exactly that; returns 1 then. Restart services only
+# after a change: a step run twice changes nothing. Nothing goes through /tmp
+# (configs hold tokens). Don't pipe into it: a failure would read as
+# "unchanged" in the pipeline's subshell — use < or <<.
+write_file() {
+   local mode=$1 dest=$2 content
+   content=$(
+      cat
+      echo .
+   )
+   content=${content%.}
+   if printf '%s' "$content" | sudo cmp -s - "$dest" 2>/dev/null &&
+      [ "$(sudo stat -c %a "$dest")" = "$mode" ]; then
+      return 1
+   fi
+   printf '%s' "$content" | sudo install -m "$mode" -o root -g root /dev/stdin "$dest" || {
+      err "Cannot write $dest"
+      exit 1
+   }
 }
 
 # ── APT ────────────────────────────────────────────────────

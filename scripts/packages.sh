@@ -37,9 +37,6 @@ PACKAGES=(
    ripgrep
    fd-find
    bat
-   # ble.sh (scripts/dotfiles.sh): gawk, xz for its archive
-   gawk
-   xz-utils
    # asks for the hostname before reboot/shutdown over SSH
    molly-guard
 )

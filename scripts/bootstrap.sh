@@ -33,13 +33,14 @@ main() {
 
    if ! command -v git >/dev/null; then
       echo "📥 Installing git…"
-      as_root apt-get update -qq
-      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates >/dev/null
+      # A fresh cloud VM runs apt-daily at boot: wait for its lock.
+      as_root apt-get update -qq -o DPkg::Lock::Timeout=300
+      as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o DPkg::Lock::Timeout=300 git ca-certificates >/dev/null
    fi
 
    if [ -d "$dir/.git" ]; then
-      echo "📥 Updating $dir"
-      git -C "$dir" pull --ff-only
+      # Not pulled here: dfs update checks commit signatures (docs/dfs.md).
+      echo "📁 Using the clone in $dir (update it with: dfs update)"
    elif [ -e "$dir" ]; then
       echo "bootstrap: $dir exists and is not a git clone — move it away or set DFS_DIR" >&2
       return 1
