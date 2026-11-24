@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -269,5 +273,56 @@ func TestTailBuffer(t *testing.T) {
 	_, _ = b.Write([]byte("0123456789"))
 	if got := b.String(); got != "56789" {
 		t.Errorf("big write = %q", got)
+	}
+}
+
+func TestIsPublic(t *testing.T) {
+	for ip, want := range map[string]bool{
+		"203.0.113.5": true, "8.8.8.8": true, "2001:4860:4860::8888": true,
+		"192.168.215.2": false, "10.1.2.3": false, "172.16.0.1": false, "100.101.102.103": false,
+		"127.0.0.1": false, "169.254.1.1": false, "fd7a:115c:a1e0::1": false, "fe80::1": false,
+	} {
+		if got := isPublic(net.ParseIP(ip)); got != want {
+			t.Errorf("isPublic(%s) = %v", ip, got)
+		}
+	}
+}
+
+// Behind NAT the menu shows the address the Internet sees, asked once and
+// kept; a server with a public address of its own asks nobody.
+func TestServerIP(t *testing.T) {
+	asked := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		fmt.Fprint(w, "fl=123\nh=1.1.1.1\nip=203.0.113.77\nts=1\n")
+	}))
+	defer srv.Close()
+	if got, err := lookupPublicIP(srv.URL); err != nil || got != "203.0.113.77" {
+		t.Fatalf("lookup = %q, %v", got, err)
+	}
+	if _, err := lookupPublicIP(srv.URL + "/missing\x00"); err == nil {
+		t.Error("a bad URL must fail")
+	}
+
+	old := publicIPURL
+	publicIPURL = srv.URL
+	defer func() {
+		publicIPURL = old
+		publicIP.ip, publicIP.next = "", time.Time{}
+	}()
+	asked = 0
+	local := localIP()
+	if ip := net.ParseIP(local); ip != nil && isPublic(ip) {
+		if serverIP() != local || asked != 0 {
+			t.Errorf("a public local address is shown as it is, without asking")
+		}
+		return
+	}
+	if got := serverIP(); got != "203.0.113.77" {
+		t.Errorf("behind NAT: %q", got)
+	}
+	serverIP()
+	if asked != 1 {
+		t.Errorf("asked %d times, want once (cached)", asked)
 	}
 }

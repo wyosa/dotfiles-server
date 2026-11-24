@@ -27,6 +27,12 @@ Verification): whoever controls your Telegram account controls the panel.
 `← Back` and `↻ Refresh`, confirmations appear in the same message. After
 2 minutes without taps the panel returns to the main menu.
 
+The menu's title is the server: its public address, CPU, cores, RAM and the
+root disk (`203.0.113.5 / EPYC 7763 / 4 cores / 8GB RAM / 80GB SSD`). Behind
+NAT (at home, in a VM) the bot learns the public address from Cloudflare
+(`https://1.1.1.1/cdn-cgi/trace`, once an hour); a server with a public
+address of its own asks nobody.
+
 A typed command (`/status`, `/reboot`, …) opens a standalone window:
 `✕ Close` / `✕ Cancel` remove it.
 

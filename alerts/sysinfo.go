@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -522,10 +525,78 @@ func installedRAM(memTotal float64) float64 {
 	return memTotal
 }
 
-// serverIP is the address the server reaches the Internet from: the source
+// publicIPURL answers "ip=<the caller's address>" among other lines:
+// Cloudflare's trace, reached by address (no DNS). "" turns the lookup off.
+var publicIPURL = "https://1.1.1.1/cdn-cgi/trace"
+
+var publicIP struct {
+	sync.Mutex
+	ip   string
+	next time.Time // when to ask again
+}
+
+// serverIP is the address the Internet reaches the server at. A VPS has it
+// on its interface; behind NAT (at home, in a VM) the bot asks publicIPURL —
+// once an hour, after a failure again in 5 minutes — and shows the local
+// address until it knows.
+func serverIP() string {
+	local := localIP()
+	if ip := net.ParseIP(local); (ip != nil && isPublic(ip)) || publicIPURL == "" {
+		return local
+	}
+	publicIP.Lock()
+	defer publicIP.Unlock()
+	if time.Now().After(publicIP.next) {
+		if ip, err := lookupPublicIP(publicIPURL); err == nil {
+			publicIP.ip, publicIP.next = ip, time.Now().Add(time.Hour)
+		} else {
+			log.Printf("public address: %v", err)
+			publicIP.next = time.Now().Add(5 * time.Minute)
+		}
+	}
+	if publicIP.ip != "" {
+		return publicIP.ip
+	}
+	return local
+}
+
+// lookupPublicIP reads the "ip=" line of a trace answer.
+func lookupPublicIP(url string) (string, error) {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%s: %s", url, resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		if strings.HasPrefix(line, "ip=") {
+			if ip := net.ParseIP(strings.TrimSpace(line[3:])); ip != nil {
+				return ip.String(), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%s: no ip= line", url)
+}
+
+var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
+// isPublic: an address the Internet can reach — not private, carrier NAT
+// (100.64/10, also Tailscale), link-local or loopback.
+func isPublic(ip net.IP) bool {
+	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !cgnat.Contains(ip)
+}
+
+// localIP is the address the server reaches the Internet from: the source
 // of its default route (dialing UDP sends nothing). Without a route, the
 // first non-loopback IPv4; "" when there is none.
-func serverIP() string {
+func localIP() string {
 	if c, err := net.Dial("udp", "1.1.1.1:53"); err == nil {
 		defer c.Close()
 		if a, ok := c.LocalAddr().(*net.UDPAddr); ok && !a.IP.IsLoopback() {
