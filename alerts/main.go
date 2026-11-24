@@ -37,9 +37,7 @@ Commands:
                     -code CODE: only chats that sent a message containing CODE
   upgrades-report   report the last unattended-upgrades run [-log PATH]
   status            print the server status
-  stats             print metrics sparklines [-range 1h|24h|7d]
-  widget-preview    print the chart widget with a stub Telegram API, for a
-                    browser [-range 24h] [-theme light|dark]
+  stats             print metrics charts [-range 1h|24h|7d]
   version           print the version
 
 Config: /etc/server-alerts/config.env (override with -config PATH or
@@ -80,8 +78,6 @@ func realMain(args []string) int {
 		return cmdStatus(rest)
 	case "stats":
 		return cmdStats(rest)
-	case "widget-preview":
-		return cmdWidgetPreview(rest)
 	}
 	fmt.Fprintf(os.Stderr, "server-alerts: unknown command %q\n\n%s", name, usageText)
 	return 2
@@ -283,34 +279,7 @@ func cmdStats(args []string) int {
 		fail(fmt.Errorf("unknown range %q (1h, 24h or 7d)", *rng))
 		return 2
 	}
-	fmt.Println(statsText(loadSeries(cfg.MetricsDir, spec, time.Now()), plainFmt))
-	return 0
-}
-
-func cmdWidgetPreview(args []string) int {
-	c := newCLI("widget-preview")
-	rng := c.fs.String("range", "24h", "initial range: 1h, 24h or 7d")
-	theme := c.fs.String("theme", "light", "light or dark")
-	cfg, code := c.parse(args)
-	if cfg == nil {
-		return code
-	}
-	spec, ok := findRange(*rng)
-	if !ok {
-		fail(fmt.Errorf("unknown range %q (1h, 24h or 7d)", *rng))
-		return 2
-	}
-	now := time.Now()
-	data := map[string]string{}
-	for _, r := range rangeSpecs {
-		data[r.Name] = encodePayload(cfg.ServerName, loadSeries(cfg.MetricsDir, r, now))
-	}
-	html, err := previewHTML(*theme, spec.Name, data)
-	if err != nil {
-		fail(err)
-		return 2
-	}
-	fmt.Print(html)
+	fmt.Println(statsText(withSizes(loadSeries(cfg.MetricsDir, spec, time.Now())), plainFmt))
 	return 0
 }
 

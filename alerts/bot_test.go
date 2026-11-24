@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ func botFake() *fakeAPI {
 	f := &fakeAPI{}
 	f.handler = func(n int, method string) (int, string) {
 		switch method {
-		case "sendMessage", "sendWidget":
+		case "sendMessage":
 			return 200, fmt.Sprintf(`{"ok":true,"result":{"message_id":%d,"date":1,"chat":{"id":42,"type":"private"}}}`, 1000+n)
 		case "editMessageText":
 			return 200, `{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":42,"type":"private"}}}`
@@ -412,67 +413,14 @@ func TestCloseButton(t *testing.T) {
 	}
 }
 
-func TestWidgetsUnavailableAreCached(t *testing.T) {
-	d, f := newTestDaemon(t, &Config{ChatID: 42})
-	f.handler = func(n int, method string) (int, string) {
-		switch method {
-		case "sendWidget":
-			return 400, `{"ok":false,"error_code":400,"description":"Bad Request: INPUT_MEDIA_WIDGET_NOT_ALLOWED"}`
-		case "sendMessage":
-			return 200, fmt.Sprintf(`{"ok":true,"result":{"message_id":%d,"chat":{"id":42,"type":"private"}}}`, 1000+n)
-		}
-		return 200, `{"ok":true,"result":true}`
-	}
-	ctx := context.Background()
-	panel := openTestPanel(t, d)
-	d.handleUpdate(ctx, callbackOn(panel, "v:stats:24h", 42))
-	if !has(keyboardData(t, f.calls("editMessageText")[0]), "w:24h") {
-		t.Fatal("interactive chart button missing in a private chat")
-	}
-	f.reset()
-	d.handleUpdate(ctx, callbackOn(panel, "w:24h", 42))
-	if len(f.calls("sendWidget")) != 1 || !d.store.widgetsOff(time.Now()) {
-		t.Fatal("widget failure not cached")
-	}
-	if a := f.calls("answerCallbackQuery"); len(a) != 1 || a[0]["show_alert"] != true {
-		t.Errorf("answer = %v", a)
-	}
-	edits := f.calls("editMessageText")
-	if len(edits) != 1 || has(keyboardData(t, edits[0]), "w:24h") || !strings.Contains(edits[0]["text"].(string), "last 24 h") {
-		t.Errorf("stats view must drop the button: %v", edits)
-	}
-	// Cached: no second attempt, and the state survives a restart.
-	f.reset()
-	d.handleUpdate(ctx, callbackOn(panel, "w:24h", 42))
-	if len(f.calls("sendWidget")) != 0 {
-		t.Error("sendWidget retried while cached")
-	}
-	if !loadStore(d.cfg.StateDir).widgetsOff(time.Now()) {
-		t.Error("widgets-off not persisted")
-	}
-}
-
-func TestWidgetQueryAndGroupStats(t *testing.T) {
-	d, f := newTestDaemon(t, &Config{ChatID: 42})
-	ctx := context.Background()
-	d.handleUpdate(ctx, Update{WidgetQuery: &WidgetQuery{ID: "wq", From: User{ID: 42}, Data: "r:1h"}})
-	d.handleUpdate(ctx, Update{WidgetQuery: &WidgetQuery{ID: "wq2", From: User{ID: 5}, Data: "r:1h"}})
-	ans := f.calls("answerWidgetQuery")
-	if len(ans) != 2 || !strings.Contains(ans[0]["data"].(string), `"r":"1h"`) || ans[1]["data"] != "" {
-		t.Errorf("answers = %v", ans)
-	}
-
+func TestGroupStats(t *testing.T) {
 	g, _ := newTestDaemon(t, &Config{ChatID: -100500})
-	text, kb, ok := g.render(ctx, "stats:1h", rootPath, viewer{chat: Chat{ID: -100500, Type: "supergroup"}})
-	if !ok || !strings.Contains(text, "last hour") {
+	text, kb, ok := g.render(context.Background(), "stats:1h", rootPath, viewer{chat: Chat{ID: -100500, Type: "supergroup"}})
+	if !ok || !strings.Contains(text, "<b>1 hour</b>") {
 		t.Fatalf("group stats: %q", text)
 	}
-	for _, row := range kb.InlineKeyboard {
-		for _, b := range row {
-			if strings.HasPrefix(b.CallbackData, "w:") {
-				t.Error("no widget button in groups")
-			}
-		}
+	if got := keyboardData(t, map[string]interface{}{"reply_markup": kb}); !has(got, "v:stats:24h") || len(got) != 5 {
+		t.Errorf("stats buttons = %v, want the three ranges, Menu and Refresh", got)
 	}
 }
 
@@ -517,4 +465,56 @@ func stubUnitProps(t *testing.T, props map[string]string) {
 	old := unitPropsFn
 	unitPropsFn = func(context.Context, string, ...string) (map[string]string, error) { return props, nil }
 	t.Cleanup(func() { unitPropsFn = old })
+}
+
+// With Bans open, sending an address turns the Bans message into the unban
+// confirmation; other text, or Bans not open, is left alone.
+func TestUnbanByMessage(t *testing.T) {
+	calls := fakeFail2ban(t, "203.0.113.17")
+	d, f := newTestDaemon(t, &Config{ChatID: 42, ActionsAllowed: true})
+	ctx := context.Background()
+	panel := openTestPanel(t, d)
+
+	f.reset()
+	d.handleUpdate(ctx, privateMsg("203.0.113.17", 42))
+	if len(f.calls("editMessageText")) != 0 || len(f.calls("deleteMessage")) != 0 {
+		t.Fatal("Bans is not open: the address must be left alone")
+	}
+
+	d.handleUpdate(ctx, callbackOn(panel, "v:bans", 42))
+	f.reset()
+	d.handleUpdate(ctx, privateMsg("hello", 42))
+	if len(f.methods()) != 0 {
+		t.Fatalf("plain text: %v", f.methods())
+	}
+	d.handleUpdate(ctx, privateMsg(" 203.0.113.17 ", 42))
+	edits := f.calls("editMessageText")
+	if len(edits) != 1 || edits[0]["message_id"].(float64) != float64(panel) || !strings.Contains(edits[0]["text"].(string), "Unban 203.0.113.17?") {
+		t.Fatalf("confirmation: %v", edits)
+	}
+	if len(f.calls("deleteMessage")) != 1 {
+		t.Error("the address message must be deleted")
+	}
+	var nonce string
+	for _, b := range keyboardData(t, edits[0]) {
+		if strings.HasPrefix(b, "ok:") {
+			nonce = b
+		}
+	}
+	f.reset()
+	d.handleUpdate(ctx, callbackOn(panel, nonce, 42))
+	d.tasks.Wait()
+	if data, _ := os.ReadFile(calls); !strings.Contains(string(data), "set sshd unbanip 203.0.113.17") {
+		t.Errorf("fail2ban calls: %s", data)
+	}
+	if p, _ := d.store.panel(42); p.Path != "bans" {
+		t.Errorf("back to %q, want bans", p.Path)
+	}
+
+	// Not banned: a notice instead of a confirmation.
+	f.reset()
+	d.handleUpdate(ctx, privateMsg("192.0.2.99", 42))
+	if sent := f.calls("sendMessage"); len(sent) != 1 || !strings.Contains(sent[0]["text"].(string), "192.0.2.99 is not banned") || len(f.calls("editMessageText")) != 0 {
+		t.Errorf("not banned: %v", f.methods())
+	}
 }

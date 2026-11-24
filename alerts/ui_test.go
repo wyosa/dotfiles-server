@@ -31,7 +31,6 @@ func TestStorePersistence(t *testing.T) {
 	s.setPanel(42, panelState{ID: 10, Path: "docker", ChatType: "private", Reset: 123})
 	s.track(tracked{Chat: 42, ID: 11, Kind: kindTemp, Path: "status", Deadline: 200})
 	s.track(tracked{Chat: 42, ID: 12, Kind: kindResult, Body: "✅ done", Deadline: 300, Total: 120})
-	s.setWidgetsOff(time.Unix(4_000_000_000, 0))
 
 	r := loadStore(dir)
 	if p, ok := r.panel(42); !ok || p.ID != 10 || p.Path != "docker" || p.Reset != 123 {
@@ -39,9 +38,6 @@ func TestStorePersistence(t *testing.T) {
 	}
 	if tr, ok := r.get(42, 12); !ok || tr.Body != "✅ done" || tr.Total != 120 {
 		t.Errorf("result = %+v", tr)
-	}
-	if !r.widgetsOff(time.Now()) {
-		t.Error("widgets-off lost")
 	}
 	if err := os.WriteFile(filepath.Join(dir, stateFile), []byte("{oops"), 0o600); err != nil {
 		t.Fatal(err)
@@ -98,7 +94,7 @@ func TestTTLTickAfterRestart(t *testing.T) {
 		t.Fatalf("deleted = %v", dels)
 	}
 	edits := f.calls("editMessageText")
-	if len(edits) != 1 || edits[0]["message_id"].(float64) != 10 || !strings.Contains(edits[0]["text"].(string), "updated") {
+	if len(edits) != 1 || edits[0]["message_id"].(float64) != 10 || !strings.HasPrefix(edits[0]["text"].(string), serverIcon+" <b>srv</b> (") {
 		t.Fatalf("panel reset = %v", edits)
 	}
 	if p, _ := d.store.panel(42); p.Path != rootPath || p.Reset != 0 {

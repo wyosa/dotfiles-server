@@ -161,11 +161,6 @@ func (c *Config) isAdmin(userID int64, chatType string) bool {
 	return false
 }
 
-// canQuery: who may load stats through the widget (it lives in the private chat).
-func (c *Config) canQuery(userID int64) bool {
-	return c.isAdmin(userID, "private")
-}
-
 func (c *Config) requireChat() error {
 	if err := c.requireToken(); err != nil {
 		return err

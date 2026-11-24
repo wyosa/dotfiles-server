@@ -28,9 +28,6 @@ type daemon struct {
 	store   *store         // panels, deletion schedule (STATE_DIR)
 	tasks   sync.WaitGroup // background handlers and watchers
 
-	lastMu sync.Mutex
-	last   Sample // newest metrics sample
-
 	restarts map[string]restartTrack // docker RestartCount per container (monitor goroutine only)
 
 	watchMu        sync.Mutex
@@ -561,7 +558,7 @@ func diskProblem(dk Disk, level int) Problem {
 	}
 	return Problem{
 		Key:      "disk:" + dk.Mount,
-		Alert:    alert(sym, head, fmt.Sprintf("%s · %d%% used · %s free", dk.Mount, dk.UsedPct, humanBytes(dk.Avail))),
+		Alert:    alert(sym, head, fmt.Sprintf("%s · %d%% used · %s free", dk.Mount, dk.UsedPct, compactSize(float64(dk.Avail)))),
 		Resolved: alert("✓", "Disk space is OK again", fmt.Sprintf("%s · %d%% used", dk.Mount, dk.UsedPct)),
 	}
 }

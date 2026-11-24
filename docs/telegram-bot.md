@@ -30,6 +30,11 @@ Verification): whoever controls your Telegram account controls the panel.
 A typed command (`/status`, `/reboot`, …) opens a standalone window:
 `✕ Close` / `✕ Cancel` remove it.
 
+With Bans open, send an address to unban it: the Bans message asks for
+confirmation and then shows the list again. In a group the bot sees plain
+messages only with privacy mode off (or as an admin); `/unban <ip>` works
+everywhere.
+
 The chat stays clean: typed commands are removed, bot replies delete
 themselves 2 minutes after the last tap, action results arrive as a separate
 message with a countdown. Alerts stay until `✕ Dismiss`.
@@ -91,10 +96,14 @@ push monitor).
 
 ## Charts
 
-Metrics are sampled every minute and kept for 8 days. Charts are text
-sparklines; when Telegram enables
-[widgets](https://core.telegram.org/bots/widgets) for the bot, an interactive
-HTML chart is offered as well.
+Metrics are sampled every minute and kept for 8 days. Graphs shows CPU (%),
+RAM and disk `/` (bytes) and network as text: a line of block characters per
+metric with the top of its scale on the left and a shared time axis
+(`-24h … now`) underneath. They are as wide as a Telegram Desktop message
+gets; on a phone the chart lines wrap.
+
+Times of day (backup snapshots, next run, unit start) are the server's, with
+its zone (`Nov 24 03:00 UTC`): set `TIMEZONE` (`system` step) to see your own.
 
 ## Settings
 

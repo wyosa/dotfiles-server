@@ -96,7 +96,7 @@ func statusRows(s statusInfo, diskThreshold int) [][2]string {
 		add("memory", unknown(s.MemErr))
 	} else {
 		used := s.MemTotal - s.MemAvail
-		add("memory", fmt.Sprintf("%s of %s · %d%%", humanBytes(used), humanBytes(s.MemTotal), usedPercent(used, s.MemAvail)))
+		add("memory", fmt.Sprintf("%s · %d%%", usedOf(float64(used), installedRAM(float64(s.MemTotal))), usedPercent(used, s.MemAvail)))
 	}
 	switch {
 	case s.DiskErr != nil:
@@ -105,7 +105,7 @@ func statusRows(s statusInfo, diskThreshold int) [][2]string {
 		add("disk", "no local disks")
 	}
 	for _, d := range s.Disks {
-		v := fmt.Sprintf("%d%% · %s free", d.UsedPct, humanBytes(d.Avail))
+		v := fmt.Sprintf("%s · %d%%", usedOf(float64(d.Used), float64(d.Total)), d.UsedPct)
 		if diskThreshold > 0 && d.UsedPct >= diskThreshold {
 			v += " ▲"
 		}
@@ -200,7 +200,7 @@ func renderStatus(s statusInfo, f textFmt, diskThreshold int) string {
 		lines = append(lines, fmt.Sprintf("%-8s %s", r[0], r[1]))
 	}
 	if f.html {
-		return pre(lines)
+		return table(lines)
 	}
 	return strings.Join(lines, "\n")
 }

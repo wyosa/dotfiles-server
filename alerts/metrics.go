@@ -244,8 +244,10 @@ func (s *sampler) sample(now time.Time) (Sample, bool, error) {
 			smp.Load1, _ = strconv.ParseFloat(f[0], 64)
 		}
 	}
-	if disk, err := diskUsage("/"); err == nil {
-		smp.Disk = float64(disk.UsedPct)
+	if disk, err := diskUsage("/"); err == nil { // used+avail > 0, or an error
+		// Not UsedPct: that is rounded up to whole percent, too coarse to
+		// turn back into bytes on a big disk.
+		smp.Disk = float64(disk.Used) / float64(disk.Used+disk.Avail) * 100
 	}
 	return smp, true, nil
 }
@@ -311,9 +313,6 @@ func (d *daemon) metricsLoop(ctx context.Context) {
 			d.heartbeat(now)
 			smp, ok, err := s.sample(now)
 			if err == nil && ok {
-				d.lastMu.Lock()
-				d.last = smp
-				d.lastMu.Unlock()
 				err = appendSample(d.cfg.MetricsDir, smp)
 			}
 			logErr(err)
@@ -346,13 +345,14 @@ type rangeSpec struct {
 	Name   string
 	Points int
 	Step   time.Duration
+	Tick   time.Duration // time axis: a label every Tick before now
 	Title  string
 }
 
 var rangeSpecs = []rangeSpec{
-	{Name: "1h", Points: 60, Step: time.Minute, Title: "last hour"},
-	{Name: "24h", Points: 96, Step: 15 * time.Minute, Title: "last 24 h"},
-	{Name: "7d", Points: 84, Step: 2 * time.Hour, Title: "last 7 days"},
+	{Name: "1h", Points: 60, Step: time.Minute, Tick: 15 * time.Minute, Title: "1 hour"},
+	{Name: "24h", Points: 96, Step: 15 * time.Minute, Tick: 6 * time.Hour, Title: "24 hours"},
+	{Name: "7d", Points: 84, Step: 2 * time.Hour, Tick: 24 * time.Hour, Title: "7 days"},
 }
 
 // findRange accepts 1h/24h/7d and a few aliases.
@@ -374,33 +374,52 @@ func findRange(name string) (rangeSpec, bool) {
 }
 
 type seriesStats struct {
-	Samples        int
-	LastT          int64   // newest sample
-	CPUNow, MemNow float64 // values of the newest sample
-	CPUAvg, CPUMax float64
-	MemAvg, MemMax float64
-	NetAvg, NetMax float64 // rx+tx, bytes/s
+	Samples                 int
+	LastT                   int64   // newest sample
+	CPUNow, MemNow, DiskNow float64 // values of the newest sample
+	DiskFirst               float64 // disk of the oldest sample: growth over the range
+	CPUAvg, CPUMax          float64
+	MemAvg, MemMax          float64
+	DiskAvg, DiskMax        float64 // root filesystem, % used
+	NetAvg, NetMax          float64 // rx+tx, bytes/s
 }
 
 // Series is a metrics range aggregated into buckets; NaN marks a gap.
 type Series struct {
-	Spec          rangeSpec
-	End           time.Time // end of the last bucket
-	CPU, Mem, Net []float64
-	Stats         seriesStats
+	Spec                rangeSpec
+	CPU, Mem, Disk, Net []float64
+	Stats               seriesStats
+	// Bytes behind 100% of Mem and Disk, and the totals shown (installed
+	// RAM, filesystem size). 0 = unknown: show percentages.
+	MemOf, MemTotal, DiskOf, DiskTotal float64
+}
+
+// withSizes adds today's RAM and root disk sizes. Older samples are
+// converted with them too: right unless the server was resized meanwhile.
+func withSizes(s Series) Series {
+	if data, err := os.ReadFile(procMeminfo); err == nil {
+		if total, _, err := parseMeminfo(string(data)); err == nil {
+			s.MemOf, s.MemTotal = float64(total), installedRAM(float64(total))
+		}
+	}
+	if d, err := diskUsage("/"); err == nil {
+		s.DiskOf, s.DiskTotal = float64(d.Used+d.Avail), float64(d.Total) // df: Use% is of used+avail
+	}
+	return s
 }
 
 func loadSeries(dir string, spec rangeSpec, now time.Time) Series {
 	end := now.Truncate(spec.Step).Add(spec.Step)
 	start := end.Add(-time.Duration(spec.Points) * spec.Step)
-	s := Series{Spec: spec, End: end}
+	s := Series{Spec: spec}
 	type acc struct {
-		cpu, mem, net float64
-		n             int
+		cpu, mem, net, disk float64
+		n, diskN            int // disk 0 = not measured (statfs failed)
 	}
 	buckets := make([]acc, spec.Points)
 	st := &s.Stats
 	step := int64(spec.Step / time.Second)
+	diskSamples, diskT, firstT := 0, int64(0), int64(math.MaxInt64)
 
 	for day := start.UTC().Truncate(24 * time.Hour); day.Before(end); day = day.Add(24 * time.Hour) {
 		data, err := os.ReadFile(metricsFile(dir, day))
@@ -428,16 +447,37 @@ func loadSeries(dir string, spec rangeSpec, now time.Time) Series {
 			st.CPUMax = math.Max(st.CPUMax, smp.CPU)
 			st.MemMax = math.Max(st.MemMax, smp.Mem)
 			st.NetMax = math.Max(st.NetMax, net)
+			if smp.Disk > 0 {
+				b.disk += smp.Disk
+				b.diskN++
+				diskSamples++
+				st.DiskAvg += smp.Disk
+				st.DiskMax = math.Max(st.DiskMax, smp.Disk)
+				if smp.T >= diskT {
+					diskT, st.DiskNow = smp.T, smp.Disk
+				}
+				if smp.T < firstT {
+					firstT, st.DiskFirst = smp.T, smp.Disk
+				}
+			}
 		}
 	}
 	if st.Samples > 0 {
 		n := float64(st.Samples)
 		st.CPUAvg, st.MemAvg, st.NetAvg = st.CPUAvg/n, st.MemAvg/n, st.NetAvg/n
 	}
+	if diskSamples > 0 {
+		st.DiskAvg /= float64(diskSamples)
+	}
 	s.CPU = make([]float64, spec.Points)
 	s.Mem = make([]float64, spec.Points)
 	s.Net = make([]float64, spec.Points)
+	s.Disk = make([]float64, spec.Points)
 	for i, b := range buckets {
+		s.Disk[i] = math.NaN()
+		if b.diskN > 0 {
+			s.Disk[i] = b.disk / float64(b.diskN)
+		}
 		if b.n == 0 {
 			s.CPU[i], s.Mem[i], s.Net[i] = math.NaN(), math.NaN(), math.NaN()
 			continue
@@ -457,20 +497,4 @@ func seriesMax(vals []float64) float64 {
 		}
 	}
 	return m
-}
-
-// currentCPU is the CPU usage of the newest sample, if it is recent.
-func (d *daemon) currentCPU() (float64, bool) {
-	d.lastMu.Lock()
-	last := d.last
-	d.lastMu.Unlock()
-	if time.Since(time.Unix(last.T, 0)) < 3*time.Minute {
-		return last.CPU, true
-	}
-	spec, _ := findRange("1h")
-	s := loadSeries(d.cfg.MetricsDir, spec, time.Now())
-	if s.Stats.Samples > 0 && time.Since(time.Unix(s.Stats.LastT, 0)) < 5*time.Minute {
-		return s.Stats.CPUNow, true
-	}
-	return 0, false
 }

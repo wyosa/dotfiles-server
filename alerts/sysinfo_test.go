@@ -85,12 +85,7 @@ func TestParseFail2ban(t *testing.T) {
 	}
 }
 
-func TestHumanBytesAndPercent(t *testing.T) {
-	for n, want := range map[uint64]string{512: "512B", 1536: "1.5K", 21_582_000_000: "20.1G", 3 << 40: "3.0T"} {
-		if got := humanBytes(n); got != want {
-			t.Errorf("humanBytes(%d) = %s, want %s", n, got, want)
-		}
-	}
+func TestUsedPercent(t *testing.T) {
 	if usedPercent(901, 99) != 91 || usedPercent(0, 0) != 0 || usedPercent(1, 999) != 1 {
 		t.Error("usedPercent")
 	}
@@ -113,18 +108,18 @@ func TestRenderStatusPlain(t *testing.T) {
 	s := statusInfo{
 		Uptime: 3 * time.Hour, Load: [3]string{"0.1", "0.2", "0.3"}, CPUs: 2,
 		MemTotal: 4 << 30, MemAvail: 1 << 30,
-		Disks:  []Disk{{Mount: "/", Avail: 10 << 30, UsedPct: 95}},
+		Disks:  []Disk{{Mount: "/", Total: 200 << 30, Used: 190 << 30, Avail: 10 << 30, UsedPct: 95}},
 		Units:  []string{"a<b>.service"},
 		Reboot: true, RebootPkgs: []string{"linux-image"},
 		HasF2B: true, F2B: fail2banInfo{Current: 1, Total: 9},
 	}
 	plain := renderStatus(s, plainFmt, 90)
-	want := "uptime   3h 0m\nload     0.1 of 2 cores · ok\nmemory   3.0G of 4.0G · 75%\n/        95% · 10.0G free ▲\nunits    ✗ a<b>.service\nreboot   ↯ required\nbans     1 now · 9 total"
+	want := "uptime   3h 0m\nload     0.1 of 2 cores · ok\nmemory   3.0/4GB · 75%\n/        190/200GB · 95% ▲\nunits    ✗ a<b>.service\nreboot   ↯ required\nbans     1 now · 9 total"
 	if plain != want {
 		t.Errorf("plain:\n%s", plain)
 	}
 	html := renderStatus(s, htmlFmt, 90)
-	if !strings.HasPrefix(html, "<pre>uptime") || !strings.Contains(html, "✗ a&lt;b&gt;.service") || strings.Contains(html, "docker") {
+	if !strings.HasPrefix(html, "<code>uptime") || !strings.Contains(html, "✗ a&lt;b&gt;.service") || strings.Contains(html, "docker") {
 		t.Errorf("html:\n%s", html)
 	}
 }
@@ -144,5 +139,60 @@ func TestLoadVerdict(t *testing.T) {
 		if got := loadVerdict(c.load, c.cpus); got != c.want {
 			t.Errorf("loadVerdict(%s, %d) = %q, want %q", c.load, c.cpus, got, c.want)
 		}
+	}
+}
+
+func TestPrettyCPU(t *testing.T) {
+	for in, want := range map[string]string{
+		"AMD Ryzen 7 7800X3D 8-Core Processor":          "Ryzen 7 7800X3D",
+		"AMD Ryzen 9 5950X 16-Core Processor":           "Ryzen 9 5950X",
+		"AMD Ryzen 5 PRO 4650G with Radeon Graphics":    "Ryzen 5 PRO 4650G",
+		"AMD Ryzen 7 7840HS w/ Radeon 780M Graphics":    "Ryzen 7 7840HS",
+		"AMD EPYC 7763 64-Core Processor":               "EPYC 7763",
+		"AMD EPYC-Rome Processor":                       "EPYC-Rome",
+		"Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz":     "Xeon E5-2680 v4",
+		"Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz": "Xeon Platinum 8375C",
+		"Intel Xeon Processor (Skylake, IBRS, no TSX)":  "Xeon Skylake",
+		"Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz":       "Core i7-8700",
+		"13th Gen Intel(R) Core(TM) i9-13900K":          "Core i9-13900K",
+		"Intel(R) Core(TM) Ultra 7 155H":                "Core Ultra 7 155H",
+		"Intel(R) Celeron(R) N5105 @ 2.00GHz":           "Celeron N5105",
+		"QEMU Virtual CPU version 2.5+":                 "QEMU vCPU",
+		"Common KVM processor":                          "KVM vCPU",
+		"Neoverse-N1":                                   "Neoverse-N1",
+	} {
+		if got := prettyCPU(in); got != want {
+			t.Errorf("prettyCPU(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := parseCPUInfoModel("processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 7 7800X3D 8-Core Processor\n"); got != "AMD Ryzen 7 7800X3D 8-Core Processor" {
+		t.Errorf("cpuinfo model = %q", got)
+	}
+	if got := parseCPUInfoModel("processor\t: 0\nBogoMIPS\t: 48.00\nCPU implementer\t: 0x61\n"); got != "" {
+		t.Errorf("arm cpuinfo model = %q", got)
+	}
+	for out, want := range map[string]string{
+		"Architecture:  aarch64\nVendor ID:     ARM\nModel name:    Neoverse-N1\n":                  "Neoverse-N1",
+		"Architecture:                aarch64\nVendor ID:                   Apple\nModel name: -\n": "Apple Silicon",
+		"Architecture:  aarch64\nVendor ID:     Cavium\nModel name:    -\n":                         "Cavium aarch64",
+	} {
+		if got := parseLscpuModel(out); got != want {
+			t.Errorf("lscpu model = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestRAMSize(t *testing.T) {
+	gib := uint64(1 << 30)
+	for total, want := range map[uint64]string{
+		3900 << 20: "4GB", 12303924 << 10: "12GB", 7800 << 20: "8GB", 63 * gib: "64GB", 1900 << 20: "2GB",
+		10 * gib: "10GB", 970 << 20: "1GB", 300 << 20: "300MB",
+	} {
+		if got := compactSize(installedRAM(float64(total))); got != want {
+			t.Errorf("installedRAM(%d MB) = %q, want %q", total>>20, got, want)
+		}
+	}
+	if got := compactSize(1.8 * (1 << 40)); got != "1.8TB" {
+		t.Errorf("compactSize = %q", got)
 	}
 }

@@ -9,8 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -19,6 +21,7 @@ var (
 	procUptime         = "/proc/uptime"
 	procLoadavg        = "/proc/loadavg"
 	procMeminfo        = "/proc/meminfo"
+	procCPUInfo        = "/proc/cpuinfo"
 	procMounts         = "/proc/self/mounts"
 	rebootRequiredFile = "/var/run/reboot-required"
 	rebootPkgsFile     = "/var/run/reboot-required.pkgs"
@@ -122,6 +125,7 @@ type Disk struct {
 	Mount   string
 	Device  string
 	Total   uint64
+	Used    uint64
 	Avail   uint64
 	UsedPct int
 	Files   uint64 // inodes; 0 when the filesystem doesn't report them (btrfs, zfs pools)
@@ -388,4 +392,121 @@ func zpoolUsage() map[string][2]uint64 {
 		return nil
 	}
 	return parseZpoolList(out)
+}
+
+// ── Server specs ───────────────────────────────────────────
+
+var (
+	cpuNoiseRe = regexp.MustCompile(`\((?:R|r|TM|tm)\)|\x{00AE}|\x{2122}|\s*@\s*[\d.]+\s*[GM]Hz|\s+\d+-Core(?: Processor)?|\s+(?:with|w/)\s+.*Graphics$`)
+	cpuGenRe   = regexp.MustCompile(`^\d+(?:st|nd|rd|th) Gen\s+`)
+	cpuParenRe = regexp.MustCompile(`\s*\(([^,)]*)[^)]*\)`)
+	cpuWordRe  = regexp.MustCompile(`\s+(?:CPU|Processor)\b`)
+
+	cpuNameMu sync.Mutex
+	cpuName   string
+)
+
+// prettyCPU turns a /proc/cpuinfo or lscpu name into what people call the
+// CPU: "AMD Ryzen 7 7800X3D 8-Core Processor" → "Ryzen 7 7800X3D",
+// "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz" → "Xeon E5-2680 v4",
+// "Intel Xeon Processor (Skylake, IBRS)" → "Xeon Skylake".
+func prettyCPU(s string) string {
+	switch {
+	case strings.Contains(s, "QEMU Virtual CPU"):
+		return "QEMU vCPU"
+	case strings.Contains(s, "Common KVM processor"):
+		return "KVM vCPU"
+	}
+	s = cpuNoiseRe.ReplaceAllString(s, "")
+	s = cpuGenRe.ReplaceAllString(strings.TrimSpace(s), "")
+	s = cpuParenRe.ReplaceAllString(s, " $1")
+	s = cpuWordRe.ReplaceAllString(s, "")
+	f := strings.Fields(s)
+	if len(f) > 1 && (f[0] == "Intel" || f[0] == "AMD") {
+		f = f[1:]
+	}
+	return strings.Join(f, " ")
+}
+
+// parseCPUInfoModel returns the "model name" of /proc/cpuinfo (x86; ARM
+// kernels leave it out).
+func parseCPUInfoModel(data string) string {
+	for _, line := range strings.Split(data, "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(k) == "model name" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// parseLscpuModel names an ARM CPU from lscpu: "Neoverse-N1", "Apple Silicon"
+// (a VM on a Mac: no model), or vendor and architecture.
+func parseLscpuModel(out string) string {
+	f := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			f[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	switch m, vendor := f["Model name"], f["Vendor ID"]; {
+	case m != "" && m != "-":
+		return m
+	case vendor == "Apple":
+		return "Apple Silicon"
+	default:
+		return strings.TrimSpace(vendor + " " + f["Architecture"])
+	}
+}
+
+// cpuModel is the CPU's pretty name, read once: it doesn't change while we
+// run.
+func cpuModel() string {
+	cpuNameMu.Lock()
+	defer cpuNameMu.Unlock()
+	if cpuName != "" {
+		return cpuName
+	}
+	data, _ := os.ReadFile(procCPUInfo)
+	m := parseCPUInfoModel(string(data))
+	if m == "" && hasCommand("lscpu") {
+		out, err := runCmd(context.Background(), "lscpu")
+		if err != nil {
+			return runtime.GOARCH // try again next time
+		}
+		m = parseLscpuModel(out)
+	}
+	if m = prettyCPU(m); m == "" {
+		m = runtime.GOARCH
+	}
+	cpuName = m
+	return m
+}
+
+// installedRAM is the RAM as sold: MemTotal leaves out what the kernel
+// keeps, so 3.8 GB rounds up to the usual size of 4 GB when that is within
+// 8%.
+func installedRAM(memTotal float64) float64 {
+	gib := memTotal / (1 << 30)
+	for _, s := range []float64{0.5, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048} {
+		if s >= gib && (s-gib)/s <= 0.08 {
+			return s * (1 << 30)
+		}
+	}
+	return memTotal
+}
+
+// serverSpecs is what the server is, for the menu title:
+// "Ryzen 7 7800X3D / 12 cores / 4GB RAM / 512GB" (the disk is the root
+// filesystem). Parts that can't be read are left out.
+func serverSpecs() string {
+	parts := []string{cpuModel(), plural(runtime.NumCPU(), "core")}
+	if data, err := os.ReadFile(procMeminfo); err == nil {
+		if total, _, err := parseMeminfo(string(data)); err == nil {
+			parts = append(parts, compactSize(installedRAM(float64(total)))+" RAM")
+		}
+	}
+	if d, err := diskUsage("/"); err == nil {
+		parts = append(parts, compactSize(float64(d.Total)))
+	}
+	return strings.Join(parts, " / ")
 }

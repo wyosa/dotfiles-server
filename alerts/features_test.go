@@ -95,7 +95,7 @@ func TestParseOOM(t *testing.T) {
 	if _, ok := parseOOM(journalEntry{Message: []byte(`"eth0: link up"`)}); ok {
 		t.Error("matched a normal kernel line")
 	}
-	if got := oomText([]oomKill{{Name: "nginx", PID: "1234", RSS: 1288 << 20}}); got != "▲ <b>Out of memory — a process was killed</b>\n<code>nginx (pid 1234) · 1.3G</code>" {
+	if got := oomText([]oomKill{{Name: "nginx", PID: "1234", RSS: 1288 << 20}}); got != "▲ <b>Out of memory — a process was killed</b>\n<code>nginx (pid 1234) · 1.3GB</code>" {
 		t.Errorf("one: %q", got)
 	}
 	var many []oomKill

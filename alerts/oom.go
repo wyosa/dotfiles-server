@@ -41,7 +41,7 @@ func (k oomKill) line() string {
 		s += " (pid " + k.PID + ")"
 	}
 	if k.RSS > 0 {
-		s += " · " + humanBytes(k.RSS)
+		s += " · " + compactSize(float64(k.RSS))
 	}
 	return s
 }

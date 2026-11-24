@@ -67,8 +67,7 @@ func title(symbol, name string) string {
 	return symbol + " <b>" + esc(name) + "</b>"
 }
 
-// bar draws a percentage as cells: gauges use ■□ (crisp in monospace),
-// countdowns ▰▱.
+// bar draws a percentage as cells, e.g. the countdown ▰▰▰▱.
 func bar(pct float64, cells int, full, empty string) string {
 	n := int(math.Round(pct / 100 * float64(cells)))
 	if n < 0 {
@@ -79,9 +78,33 @@ func bar(pct float64, cells int, full, empty string) string {
 	return strings.Repeat(full, n) + strings.Repeat(empty, cells-n)
 }
 
-// pre wraps lines in a <pre> table (used only for aligned tables).
-func pre(lines []string) string {
-	return "<pre>" + esc(strings.Join(lines, "\n")) + "</pre>"
+// table renders aligned rows as one inline <code> span: monospace without
+// the frame and "copy" bar clients draw around <pre> (kept for logs).
+func table(lines []string) string {
+	return "<code>" + esc(strings.Join(lines, "\n")) + "</code>"
+}
+
+// columns lays items out in two columns, row by row, when two fit in width;
+// otherwise one per line.
+func columns(items []string, width int) []string {
+	w := 0
+	for _, it := range items {
+		if n := len([]rune(it)); n > w {
+			w = n
+		}
+	}
+	if 2*w+2 > width {
+		return items
+	}
+	var rows []string
+	for i := 0; i < len(items); i += 2 {
+		if i+1 < len(items) {
+			rows = append(rows, fmt.Sprintf("%-*s  %s", w, items[i], items[i+1]))
+		} else {
+			rows = append(rows, items[i])
+		}
+	}
+	return rows
 }
 
 // clip shortens s to n runes with an ellipsis.
@@ -112,6 +135,20 @@ func (f textFmt) code(s string) string {
 		return "<code>" + esc(s) + "</code>"
 	}
 	return s
+}
+
+// clockDate is a date and time with the server's zone, "Nov 24 20:32 UTC":
+// the reader may live in another one. (Telegram's <tg-time> shows each
+// reader's own time, but clients draw it as a link, in another colour and
+// style than its line: readerDate is for where that was asked for.)
+func clockDate(t time.Time) string { return t.Local().Format("Jan 02 15:04 MST") }
+
+// readerDate shows t as the reader's Telegram does, in their time zone and
+// language: "November 25, 2026 at 03:42" (Bot API 9.5 <tg-time>; there is
+// no short month). Clients draw it like a link, so it doesn't go inside
+// <i>. Older clients show the server time with its zone.
+func readerDate(t time.Time) string {
+	return fmt.Sprintf(`<tg-time unix="%d" format="Dt">%s</tg-time>`, t.Unix(), esc(t.Local().Format("Jan 02, 2006 at 15:04 MST")))
 }
 
 var (
@@ -177,19 +214,6 @@ func truncateMessage(s string, limit int) string {
 // htmlToPlain strips tags and entities (fallback when Telegram rejects HTML).
 func htmlToPlain(s string) string {
 	return html.UnescapeString(anyTagRe.ReplaceAllString(s, ""))
-}
-
-func humanBytes(n uint64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%dB", n)
-	}
-	div, exp := uint64(unit), 0
-	for m := n / unit; m >= unit && exp < 5; m /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f%c", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func formatDuration(d time.Duration) string {

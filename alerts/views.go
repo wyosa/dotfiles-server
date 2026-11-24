@@ -15,16 +15,20 @@ import (
 // Views: each returns the message text and its own buttons; the router adds
 // Back/Refresh. Action buttons ("a:…") appear only with ALLOW_ACTIONS=1.
 //
-// Layout rules (phones show ~32 monospace / ~40 proportional characters):
-// title "◉ <b>Status</b> · <i>host</i>", a blank line, the content, an
-// optional <i> footer. Aligned tables go in one <pre>; single values in
-// <code>; charts are inline <code> lines. Symbols are monochrome only (see
-// symbols_test.go for the allowed set).
+// Layout (phones show ~34 monospace / ~40 proportional characters): the
+// title "◉ <b>Status</b>", a blank line, the content, an optional <i>
+// footer; a blank line between a summary line and its table. Tables are
+// table(): inline <code>, since clients draw a <pre> with a frame and a
+// "copy" bar (only logs keep it). Charts are inline <code> lines as wide as
+// Telegram Desktop allows (stats.go). Times carry the server's zone
+// (clockDate); readerDate only where the reader's own time was asked for.
+// Symbols are monochrome only (see symbols_test.go for the allowed set).
 
 const (
-	maxBanList      = 50
+	maxBanList      = 30 // newest bans shown; the rest is "… N more"
 	maxListButtons  = 10
 	maxUpdatesShown = 30
+	tableWidth      = 34 // monospace characters of a table row on a phone
 	defaultLogLines = 30
 	maxLogLines     = 100
 	topRows         = 8
@@ -35,10 +39,6 @@ var (
 	watchedServices = []string{"ssh.service", "docker.service", "fail2ban.service", "ufw.service", "unattended-upgrades.service", "server-backup.timer", "server-alerts.service"}
 	containerIDRe   = regexp.MustCompile(`^[0-9a-f]{12,64}$`)
 )
-
-func updated() string {
-	return "<i>updated " + time.Now().Format("15:04") + "</i>"
-}
 
 func (d *daemon) actionButton(text string, a action) (InlineButton, bool) {
 	if !d.cfg.ActionsAllowed {
@@ -51,43 +51,9 @@ func (d *daemon) actionButton(text string, a action) (InlineButton, bool) {
 // ── Menu ───────────────────────────────────────────────────
 
 func (d *daemon) viewMenu(ctx context.Context, r viewReq) view {
-	// 🖥️ test-server (updated 18:12) — uptime and load live in Status.
-	lines := []string{serverIcon + " <b>" + esc(d.cfg.ServerName) + "</b> (<i>updated " + time.Now().Format("15:04") + "</i>)"}
-
-	var gauges []string
-	gauge := func(name string, pct float64) {
-		gauges = append(gauges, fmt.Sprintf("<code>%-4s %s %4s</code>", name, bar(pct, 5, "■", "□"), formatPct(pct)))
-	}
-	if cpu, ok := d.currentCPU(); ok {
-		gauge("cpu", cpu)
-	}
-	if data, err := os.ReadFile(procMeminfo); err == nil {
-		if mem, _, err := memSwapPercent(string(data)); err == nil {
-			gauge("ram", mem)
-		}
-	}
-	if disk, err := diskUsage("/"); err == nil {
-		gauge("disk", float64(disk.UsedPct))
-	}
-	if len(gauges) > 0 {
-		lines = append(lines, "")
-		lines = append(lines, gauges...)
-	}
-
-	var state []string
-	if units, err := failedUnits(ctx); err == nil {
-		if len(units) == 0 {
-			state = append(state, "✓ all services running")
-		} else {
-			state = append(state, "✗ "+plural(len(units), "failed unit"))
-		}
-	}
-	if req, _, _ := rebootRequired(); req {
-		state = append(state, "↯ reboot required")
-	}
-	lines = append(lines, "")
-	lines = append(lines, state...)
-
+	// "🖥️ test-server (Ryzen 7 7800X3D / 12 cores / 4GB RAM / 512GB)": the
+	// state lives in Status, Graphs and the alerts.
+	text := serverIcon + " <b>" + esc(d.cfg.ServerName) + "</b> (" + esc(serverSpecs()) + ")"
 	buttons := []InlineButton{button("◉ Status", "v:status"), button("∿ Graphs", "v:stats"), button("≡ Top", "v:top"), button("◈ Services", "v:svc")}
 	if hasCommand("docker") {
 		buttons = append(buttons, button("⊞ Docker", "v:docker"))
@@ -102,13 +68,13 @@ func (d *daemon) viewMenu(ctx context.Context, r viewReq) view {
 	if rb, ok := d.actionButton("↯ Reboot", action{kind: actReboot}); ok {
 		rows = append(rows, []InlineButton{rb})
 	}
-	return view{text: strings.Join(lines, "\n"), rows: rows}
+	return view{text: text, rows: rows}
 }
 
 // ── Status and graphs ──────────────────────────────────────
 
 func (d *daemon) viewStatus(ctx context.Context, r viewReq) view {
-	text := title("◉", "Status") + "\n\n" + renderStatus(collectStatus(ctx), htmlFmt, d.cfg.DiskPercent) + "\n" + updated()
+	text := title("◉", "Status") + "\n\n" + renderStatus(collectStatus(ctx), htmlFmt, d.cfg.DiskPercent)
 	return view{text: text, rows: [][]InlineButton{{button("∿ Graphs", "v:stats")}}}
 }
 
@@ -117,7 +83,7 @@ func (d *daemon) viewStats(ctx context.Context, r viewReq) view {
 	if !ok {
 		spec, _ = findRange("24h")
 	}
-	s := loadSeries(d.cfg.MetricsDir, spec, time.Now())
+	s := withSizes(loadSeries(d.cfg.MetricsDir, spec, time.Now()))
 	var ranges []InlineButton
 	for _, rs := range rangeSpecs {
 		label := rs.Name
@@ -126,11 +92,7 @@ func (d *daemon) viewStats(ctx context.Context, r viewReq) view {
 		}
 		ranges = append(ranges, button(label, "v:stats:"+rs.Name))
 	}
-	rows := [][]InlineButton{ranges}
-	if r.chat.Type == "private" && d.widgetsAvailable() {
-		rows = append(rows, []InlineButton{button("◫ Interactive", "w:"+spec.Name)})
-	}
-	return view{text: statsText(s, htmlFmt), rows: rows}
+	return view{text: statsText(s, htmlFmt), rows: [][]InlineButton{ranges}}
 }
 
 // ── Top ────────────────────────────────────────────────────
@@ -172,22 +134,21 @@ func procTable(rows []procRow) []string {
 		if i == topRows {
 			break
 		}
-		lines = append(lines, fmt.Sprintf("%-15s %4.0f%% %7s", clip(r.Comm, 15), r.CPU, humanBytes(r.RSS*1024)))
+		lines = append(lines, fmt.Sprintf("%-15s %4.0f%% %7s", clip(r.Comm, 15), r.CPU, compactSize(float64(r.RSS*1024))))
 	}
 	return lines
 }
 
 func (d *daemon) viewTop(ctx context.Context, r viewReq) view {
-	parts := []string{title("≡", "Top"), ""}
-	for _, t := range []struct{ title, sort string }{{"by cpu", "-%cpu"}, {"by memory", "-rss"}} {
+	parts := []string{title("≡", "Top")}
+	for _, t := range []struct{ title, sort string }{{"by CPU", "-%cpu"}, {"by memory", "-rss"}} {
 		out, err := runCmd(ctx, "ps", "-eo", "pid,comm,%cpu,%mem,rss", "--sort="+t.sort, "--no-headers")
 		if err != nil {
-			parts = append(parts, "▲ "+esc(shortErr(err)))
+			parts = append(parts, "", "▲ "+esc(shortErr(err)))
 			break
 		}
-		parts = append(parts, "<b>"+t.title+"</b>", pre(procTable(parsePS(out))))
+		parts = append(parts, "", "<b>"+t.title+"</b>", table(procTable(parsePS(out))))
 	}
-	parts = append(parts, "<i>cpu: average over process lifetime</i>")
 	return view{text: strings.Join(parts, "\n")}
 }
 
@@ -263,7 +224,7 @@ func (d *daemon) viewDocker(ctx context.Context, r viewReq) view {
 			}
 		}
 	}
-	text := fmt.Sprintf("%s\n\n%s\n<i>%d of %d running · tap one for details</i>", head, pre(rows), running, len(cs))
+	text := fmt.Sprintf("%s\n\n%s\n<i>%d of %d running · tap one for details</i>", head, table(rows), running, len(cs))
 	return view{text: text, rows: chunkButtons(buttons, 2)}
 }
 
@@ -290,7 +251,7 @@ func (d *daemon) viewContainer(ctx context.Context, r viewReq) view {
 		kv = append(kv, fmt.Sprintf("%-8s %s", "up", formatDuration(time.Since(t))))
 	}
 	kv = append(kv, fmt.Sprintf("%-8s %s", "restarts", f[4]))
-	lines := []string{title("⊞", name), "", pre(kv)}
+	lines := []string{title("⊞", name), "", table(kv)}
 	if r.logs {
 		if logs, err := runCmdCombined(ctx, "docker", "logs", "--tail", "5", id); err == nil && strings.TrimSpace(logs) != "" {
 			lines = append(lines, "<b>last lines</b>", "<pre>"+esc(tailToFit(strings.TrimSpace(logs), 1500))+"</pre>")
@@ -381,7 +342,7 @@ func (d *daemon) viewServices(ctx context.Context, r viewReq) view {
 		}
 	}
 	if len(rows) > 0 {
-		lines = append(lines, pre(rows))
+		lines = append(lines, "", table(rows))
 	}
 	var buttons []InlineButton
 	seen := map[string]bool{}
@@ -393,9 +354,6 @@ func (d *daemon) viewServices(ctx context.Context, r viewReq) view {
 		if b, ok := navButton(clip(shortUnit(u), 20), "svc/u:"+u); ok {
 			buttons = append(buttons, b)
 		}
-	}
-	if len(buttons) > 0 {
-		lines = append(lines, "<i>tap a service for details</i>")
 	}
 	return view{text: strings.Join(lines, "\n"), rows: chunkButtons(buttons, 2)}
 }
@@ -419,18 +377,18 @@ func (d *daemon) viewUnit(ctx context.Context, r viewReq) view {
 	}
 	kv := []string{fmt.Sprintf("%-8s %s %s (%s)", "state", unitMark(p["ActiveState"]), p["ActiveState"], p["SubState"])}
 	if since := p["ActiveEnterTimestamp"]; since != "" && since != "n/a" {
-		if t, err := time.Parse("Mon 2006-01-02 15:04:05 MST", since); err == nil {
-			since = t.Format("Jan 02 15:04") + " · " + formatDuration(time.Since(t))
+		if t, ok := parseSystemdTime(since); ok {
+			since = clockDate(t) + " · " + formatDuration(time.Since(t))
 		}
-		kv = append(kv, fmt.Sprintf("%-8s %s", "since", clip(since, 24)))
+		kv = append(kv, fmt.Sprintf("%-8s %s", "since", clip(since, 25)))
 	}
 	if mem, err := strconv.ParseUint(p["MemoryCurrent"], 10, 64); err == nil {
-		kv = append(kv, fmt.Sprintf("%-8s %s", "memory", humanBytes(mem)))
+		kv = append(kv, fmt.Sprintf("%-8s %s", "memory", compactSize(float64(mem))))
 	}
 	if n := p["NRestarts"]; n != "" && n != "0" {
 		kv = append(kv, fmt.Sprintf("%-8s %s", "restarts", n))
 	}
-	lines = append(lines, "", pre(kv))
+	lines = append(lines, "", table(kv))
 	if r.logs {
 		if logs, err := runCmd(ctx, "journalctl", "-u", unit, "-n", "5", "--no-pager", "-o", "cat"); err == nil && strings.TrimSpace(logs) != "" {
 			lines = append(lines, "<b>last lines</b>", "<pre>"+esc(tailToFit(strings.TrimSpace(logs), 1500))+"</pre>")
@@ -493,6 +451,63 @@ func parseAptUpgradable(out string) []aptUpgrade {
 	return ups
 }
 
+// updateRows lists packages with their new versions: the name column is
+// as wide as the longest name (up to 20), the row as wide as a table gets.
+func updateRows(ups []aptUpgrade) []string {
+	nameW := 0
+	for _, u := range ups {
+		if n := len([]rune(u.Name)); n > nameW {
+			nameW = n
+		}
+	}
+	if nameW > 20 {
+		nameW = 20
+	}
+	rows := make([]string, 0, len(ups))
+	for _, u := range ups {
+		rows = append(rows, fmt.Sprintf("%-*s %s", nameW, clip(u.Name, nameW), clip(u.Version, tableWidth-nameW-1)))
+	}
+	return rows
+}
+
+// updateGroups shows security updates first, then the rest, like Top's
+// tables; the headings appear only when there are both. At most
+// maxUpdatesShown rows.
+func updateGroups(ups []aptUpgrade) []string {
+	var sec, other []aptUpgrade
+	for _, u := range ups {
+		if u.Security {
+			sec = append(sec, u)
+		} else {
+			other = append(other, u)
+		}
+	}
+	var lines []string
+	left := maxUpdatesShown
+	for _, g := range []struct {
+		title string
+		ups   []aptUpgrade
+	}{{"security", sec}, {"other", other}} {
+		if len(g.ups) == 0 || left == 0 {
+			continue
+		}
+		shown := g.ups
+		if len(shown) > left {
+			shown = shown[:left]
+		}
+		left -= len(shown)
+		lines = append(lines, "")
+		if len(sec) > 0 && len(other) > 0 {
+			lines = append(lines, "<b>"+g.title+"</b>")
+		}
+		lines = append(lines, table(updateRows(shown)))
+	}
+	if hidden := len(ups) - maxUpdatesShown; hidden > 0 {
+		lines = append(lines, fmt.Sprintf("<i>… %d more</i>", hidden))
+	}
+	return lines
+}
+
 func (d *daemon) viewUpdates(ctx context.Context, r viewReq) view {
 	head := title("↓", "Updates")
 	out, err := runCmdTimeout(ctx, time.Minute, "apt", "list", "--upgradable")
@@ -511,22 +526,7 @@ func (d *daemon) viewUpdates(ctx context.Context, r viewReq) view {
 		lines = append(lines, "✓ everything is up to date")
 	} else {
 		lines = append(lines, fmt.Sprintf("<b>%s</b> · %d security", plural(len(ups), "package"), security))
-		var rows []string
-		for i, u := range ups {
-			if i == maxUpdatesShown {
-				rows = append(rows, fmt.Sprintf("… %d more", len(ups)-i))
-				break
-			}
-			mark := " "
-			if u.Security {
-				mark = "◆"
-			}
-			rows = append(rows, mark+" "+clip(u.Name, 30))
-		}
-		lines = append(lines, pre(rows))
-		if security > 0 {
-			lines = append(lines, "<i>◆ security update</i>")
-		}
+		lines = append(lines, updateGroups(ups)...)
 	}
 	if st, err := os.Stat(aptStampFile); err == nil {
 		lines = append(lines, "<i>lists refreshed "+formatDuration(time.Since(st.ModTime()))+" ago</i>")
@@ -546,7 +546,6 @@ type snapshot struct {
 	Time    time.Time `json:"time"`
 	ID      string    `json:"id"`
 	ShortID string    `json:"short_id"`
-	Paths   []string  `json:"paths"`
 }
 
 // lastSnapshots parses `restic snapshots --json` and returns the newest n,
@@ -573,9 +572,7 @@ func (d *daemon) viewBackup(ctx context.Context, r viewReq) view {
 		switch {
 		case isRunningState(p["ActiveState"]):
 			lines = append(lines, "● a backup is running now")
-		case p["Result"] == "success":
-			lines = append(lines, "✓ last run succeeded")
-		case p["Result"] != "":
+		case p["Result"] != "" && p["Result"] != "success":
 			lines = append(lines, "✗ last run: "+esc(p["Result"]))
 		}
 	}
@@ -601,13 +598,21 @@ func (d *daemon) viewBackup(ctx context.Context, r viewReq) view {
 			if id == "" && len(s.ID) >= 8 {
 				id = s.ID[:8]
 			}
-			rows = append(rows, s.Time.Local().Format("Jan 02 15:04")+"  "+id)
+			rows = append(rows, clockDate(s.Time)+"  "+id)
 		}
-		lines = append(lines, pre(rows))
+		if lines[len(lines)-1] != "" { // no state lines above: the title's gap is enough
+			lines = append(lines, "")
+		}
+		lines = append(lines, table(rows))
 	}
 	if p, err := unitProps(ctx, "server-backup.timer", "NextElapseUSecRealtime"); err == nil {
 		if next := p["NextElapseUSecRealtime"]; next != "" && next != "n/a" {
-			lines = append(lines, "<i>next run "+esc(next)+"</i>")
+			if t, ok := parseSystemdTime(next); ok {
+				next = readerDate(t)
+			} else {
+				next = esc(next)
+			}
+			lines = append(lines, "", "◷ next run "+next)
 		}
 	}
 	var rows [][]InlineButton
@@ -628,30 +633,22 @@ func (d *daemon) viewBans(ctx context.Context, r viewReq) view {
 	case err != nil:
 		return view{text: head + "\n\n▲ " + esc(shortErr(err))}
 	}
-	lines := []string{head, "", fmt.Sprintf("sshd jail · <b>%d</b> banned · %d total", info.Current, info.Total)}
-	var buttons []InlineButton
+	lines := []string{head, "", fmt.Sprintf("sshd jail · <b>%d</b> banned / %d total", info.Current, info.Total)}
 	if len(info.IPs) > 0 {
-		ips, extra := info.IPs, 0
-		if len(ips) > maxBanList {
-			ips, extra = ips[:maxBanList], len(ips)-maxBanList
+		// Newest first (fail2ban lists them in ban order), two columns.
+		ips := make([]string, 0, maxBanList)
+		for i := len(info.IPs) - 1; i >= 0 && len(ips) < maxBanList; i-- {
+			ips = append(ips, info.IPs[i])
 		}
-		if extra > 0 {
-			ips = append(ips, fmt.Sprintf("… %d more", extra))
+		lines = append(lines, "", table(columns(ips, tableWidth)))
+		if more := len(info.IPs) - len(ips); more > 0 {
+			lines = append(lines, fmt.Sprintf("<i>… %d more</i>", more))
 		}
-		lines = append(lines, pre(ips))
-		for _, ip := range info.IPs {
-			if len(buttons) == maxListButtons {
-				break
-			}
-			if b, ok := d.actionButton("✕ "+ip, action{kind: actUnban, arg: ip}); ok {
-				buttons = append(buttons, b)
-			}
-		}
-		if len(buttons) > 0 {
-			lines = append(lines, "<i>tap an address to unban it</i>")
+		if d.cfg.ActionsAllowed {
+			lines = append(lines, "", "<i>send an address here to unban it</i>")
 		}
 	}
-	return view{text: strings.Join(lines, "\n"), rows: chunkButtons(buttons, 2)}
+	return view{text: strings.Join(lines, "\n")}
 }
 
 // ── Help ───────────────────────────────────────────────────

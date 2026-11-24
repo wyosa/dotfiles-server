@@ -7,7 +7,6 @@ import (
 	"go/token"
 	"html"
 	"math"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -24,10 +23,10 @@ import (
 //
 //	⌂ host  ◉ status  ∿ graphs  ≡ top  ◈ services  ⊞ docker  ⊡ backup
 //	↓ updates  ⊘ bans/denied  ? help  ↯ reboot  ↻ refresh  ↺ restart
-//	← back  ☰ menu  ▤ logs  ◫ interactive chart  ▸ run
+//	← back  ☰ menu  ▤ logs  ▸ run  ◷ scheduled
 //	✓ ok/confirm/resolved  ✗ failed  ✕ cancel/close  ▲ warning  ○ info/stopped
-//	● running/online  ◌ in progress  → login  ◆ security  ■□ gauges  ▰▱ countdown
-const allowedSymbols = "⌂◉∿≡◈⊞⊡↓⊘↯↻↺←→☰▤◫▸✓✗✕▲○●◌◆■□▰▱"
+//	● running/online  ◌ in progress  → login  ▰▱ countdown
+const allowedSymbols = "⌂◉∿≡◈⊞⊡↓⊘↯↻↺←→☰▤▸◷✓✗✕▲○●◌▰▱"
 
 func symbolAllowed(r rune) bool {
 	switch {
@@ -76,7 +75,7 @@ func seedMetrics(t *testing.T, dir string) {
 	for i := 0; i < 300; i++ {
 		ts := now.Add(-time.Duration(i) * time.Minute)
 		v := 30 + 20*math.Sin(float64(i)/20)
-		if err := appendSample(dir, Sample{T: ts.Unix(), CPU: v, Mem: 40 + v/10, RX: v * 1e5, TX: v * 3e4}); err != nil {
+		if err := appendSample(dir, Sample{T: ts.Unix(), CPU: v, Mem: 40 + v/10, Disk: 67 + float64(i%3), RX: v * 1e5, TX: v * 3e4}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -88,6 +87,7 @@ func allMessages(t *testing.T) map[string]string {
 	d, _ := newTestDaemon(t, &Config{ChatID: 42, ActionsAllowed: true})
 	d.cfg.ServerName = "test-server"
 	seedMetrics(t, d.cfg.MetricsDir)
+	fakeBackup(t)
 	ctx := context.Background()
 	msgs := map[string]string{}
 
@@ -157,7 +157,6 @@ func allMessages(t *testing.T) map[string]string {
 	spec, _ := findRange("24h")
 	s := loadSeries(d.cfg.MetricsDir, spec, time.Now())
 	msgs["stats plain"] = statsText(s, plainFmt)
-	msgs["chart caption"] = statsCaption(s)
 	msgs["status plain"] = renderStatus(collectStatus(ctx), plainFmt, 90)
 	msgs["status ssh"] = renderStatus(statusInfo{CPUs: 4, Load: [3]string{"0.4", "0.3", "0.2"}, SSH: "passwords allowed ▲"}, htmlFmt, 90)
 	for _, c := range botCommands {
@@ -208,41 +207,87 @@ func TestSourceLiteralsMonochrome(t *testing.T) {
 			return true
 		})
 	}
-	data, err := os.ReadFile("widget.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkMonochrome(t, "widget.html", string(data))
 }
 
 var (
-	preRe  = regexp.MustCompile(`(?s)<pre>(.*?)</pre>`)
-	tagRe2 = regexp.MustCompile(`<[^>]+>`)
+	preRe    = regexp.MustCompile(`(?s)<pre>(.*?)</pre>`)
+	codeRe   = regexp.MustCompile(`(?s)<code>([^<]*\n[^<]*)</code>`) // a table: multi-line code
+	tagRe2   = regexp.MustCompile(`<[^>]+>`)
+	chartRe  = regexp.MustCompile(`(?m)^<code>[^<]*</code>$`)
+	hhmmRe   = regexp.MustCompile(`\b\d{2}:\d{2}\b`)
+	zoneRe   = regexp.MustCompile(`^ ([A-Z]{2,5}|[+-]\d{2,4})\b`)
+	countRe  = regexp.MustCompile(`closes in \d+:\d{2}`)
+	desktopW = 50 // monospace characters in a Telegram Desktop message (msgMaxWidth 430 px)
 )
 
-// Lines must fit a phone: ~40 proportional characters, 34 in <pre> tables.
+// Lines must fit a phone: ~40 proportional characters, 34 in tables.
+// Charts are the exception: they take the width of a desktop message.
 func TestLinesFitAPhone(t *testing.T) {
 	msgs := allMessages(t)
-	for _, name := range []string{"view menu", "view status", "view stats", "view top", "view svc", "view help",
+	if chartLineMax > desktopW {
+		t.Errorf("chart lines are %d characters, a desktop message fits %d", chartLineMax, desktopW)
+	}
+	for _, name := range []string{"view stats", "view stats:1h", "view stats:7d"} {
+		lines := chartRe.FindAllString(msgs[name], -1)
+		if len(lines) != 5 { // CPU, RAM, Disk, Net and the time axis
+			t.Errorf("%s: %d chart lines", name, len(lines))
+		}
+		for _, l := range lines {
+			if n := len([]rune(html.UnescapeString(tagRe2.ReplaceAllString(l, "")))); n > chartLineMax {
+				t.Errorf("%s: chart line has %d chars: %q", name, n, l)
+			}
+		}
+	}
+	// The menu title "🖥️ name (cpu / cores / RAM / disk)" may wrap like prose.
+	for _, name := range []string{"view status", "view stats", "view top", "view svc", "view help",
 		"confirm reboot", "confirm restart-unit", "result", "alert disk", "alert disk resolved", "alert ssh login", "alert startup",
 		"alert boot", "alert crash", "alert unit", "alert reboot", "alert docker unhealthy", "upgrades ok", "upgrades errors", "event ban", "event backup failed",
 		"alert disk nearly full", "alert disk full", "alert inodes", "alert inodes resolved", "alert inodes nearly", "alert inodes out", "alert oom one", "alert oom many", "status ssh"} {
 		text := msgs[name]
-		for _, m := range preRe.FindAllStringSubmatch(text, -1) {
+		for _, m := range append(preRe.FindAllStringSubmatch(text, -1), codeRe.FindAllStringSubmatch(text, -1)...) {
 			for _, l := range strings.Split(html.UnescapeString(m[1]), "\n") {
 				if n := len([]rune(l)); n > 34 {
 					t.Errorf("%s: table line has %d chars: %q", name, n, l)
 				}
 			}
 		}
-		plain := preRe.ReplaceAllString(text, "")
+		plain := codeRe.ReplaceAllString(preRe.ReplaceAllString(text, ""), "")
+		if strings.HasPrefix(name, "view stats") {
+			plain = chartRe.ReplaceAllString(plain, "")
+		}
+		limit := 40
+		if strings.HasPrefix(name, "view stats") { // desktop-wide anyway, for its charts
+			limit = desktopW
+		}
 		for _, l := range strings.Split(html.UnescapeString(tagRe2.ReplaceAllString(plain, "")), "\n") {
 			if strings.HasPrefix(l, "▲ ") { // environment errors in the test container
 				continue
 			}
-			if n := len([]rune(l)); n > 40 {
+			if n := len([]rune(l)); n > limit {
 				t.Errorf("%s: line has %d chars: %q", name, n, l)
 			}
 		}
+	}
+}
+
+// Times of day carry the server's zone ("20:32 UTC"): the reader may live
+// in another one. Log timestamps (with seconds) are left as they are.
+func TestTimesShowTheirZone(t *testing.T) {
+	times := 0
+	for name, text := range allMessages(t) {
+		text = countRe.ReplaceAllString(text, "")
+		for _, m := range hhmmRe.FindAllStringIndex(text, -1) {
+			rest := text[m[1]:]
+			if strings.HasPrefix(rest, ":") {
+				continue
+			}
+			times++
+			if !zoneRe.MatchString(rest) {
+				t.Errorf("%s: %q has no zone:\n%s", name, text[m[0]:m[1]], text)
+			}
+		}
+	}
+	if times < 2 { // the backup snapshots
+		t.Errorf("only %d times rendered", times)
 	}
 }

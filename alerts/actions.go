@@ -279,6 +279,12 @@ var unitPropsFn = unitProps
 // manual starts and be an ordinary service. It returns an extra detail line,
 // or a refusal.
 func (d *daemon) precheck(ctx context.Context, a action) (detail, refusal string) {
+	if a.kind == actUnban {
+		if info, present, err := fail2banStatus(ctx); present && err == nil && !contains(info.IPs, a.arg) {
+			return "", "○ " + a.arg + " is not banned"
+		}
+		return "", ""
+	}
 	if a.kind == actReboot {
 		return d.rebootWarnings(ctx), ""
 	}
@@ -342,19 +348,24 @@ func (d *daemon) confirmView(a action, nonce, extra string) (string, *InlineKeyb
 	if detail != "" {
 		text += "\n" + detail
 	}
-	text += "\n\n<i>expires in 2 min · only you can confirm</i>"
+	text += "\n\n<i>expires in 2 min</i>"
 	return text, keyboard([]InlineButton{button("✓ Confirm", "ok:"+nonce), button("✕ Cancel", "no:"+nonce)})
+}
+
+// askable is what asking to confirm a needs: the permission check, then the
+// look at the target. A refusal is shown instead of the confirmation.
+func (d *daemon) askable(ctx context.Context, a action, userID int64, chatType string) (extra, refusal string) {
+	if notice := d.checkAction(a, userID, chatType); notice != "" {
+		return "", notice
+	}
+	return d.precheck(ctx, a)
 }
 
 // requestAction handles an action button: the message turns into its
 // confirmation; refusals are toasts.
 func (d *daemon) requestAction(ctx context.Context, cq *CallbackQuery, a action) {
 	chat := cq.Message.Chat
-	if notice := d.checkAction(a, cq.From.ID, chat.Type); notice != "" {
-		d.answer(ctx, cq, notice, true)
-		return
-	}
-	extra, refusal := d.precheck(ctx, a)
+	extra, refusal := d.askable(ctx, a, cq.From.ID, chat.Type)
 	if refusal != "" {
 		d.answer(ctx, cq, refusal, true)
 		return
@@ -378,11 +389,7 @@ func (d *daemon) requestAction(ctx context.Context, cq *CallbackQuery, a action)
 // the confirmation (or the refusal). Cancel deletes it; Confirm replaces it
 // with the result message.
 func (d *daemon) typedAction(ctx context.Context, chat Chat, userID int64, a action) {
-	if notice := d.checkAction(a, userID, chat.Type); notice != "" {
-		d.sendNotice(ctx, chat, esc(notice))
-		return
-	}
-	extra, refusal := d.precheck(ctx, a)
+	extra, refusal := d.askable(ctx, a, userID, chat.Type)
 	if refusal != "" {
 		d.sendNotice(ctx, chat, esc(refusal))
 		return
@@ -540,6 +547,13 @@ func unitProps(ctx context.Context, unit string, names ...string) (map[string]st
 		return nil, err
 	}
 	return parseProps(out), nil
+}
+
+// parseSystemdTime reads a `systemctl show` timestamp such as
+// "Tue 2026-11-24 03:00:00 UTC", printed in the server's time zone.
+func parseSystemdTime(s string) (time.Time, bool) {
+	t, err := time.ParseInLocation("Mon 2006-01-02 15:04:05 MST", s, time.Local)
+	return t, err == nil
 }
 
 func isRunningState(s string) bool {

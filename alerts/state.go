@@ -19,7 +19,7 @@ const (
 	stateFile = "bot-state.json"
 	spoolDir  = "spool" // alerts sent by one-shot processes, picked up by the daemon
 
-	kindTemp   = "temp"   // a view opened by a typed command or the chart widget
+	kindTemp   = "temp"   // a view opened by a typed command
 	kindResult = "result" // an action result with a countdown
 	kindAlert  = "alert"  // a pushed alert (deleted only with ALERT_TTL)
 )
@@ -69,9 +69,8 @@ type backupWatch struct {
 }
 
 type botState struct {
-	Panels          map[string]*panelState `json:"panels"`
-	Messages        []*tracked             `json:"messages"`
-	WidgetsOffUntil int64                  `json:"widgets_off_until,omitempty"`
+	Panels   map[string]*panelState `json:"panels"`
+	Messages []*tracked             `json:"messages"`
 
 	Alerts        map[string]savedProblem `json:"alerts,omitempty"`         // active problems
 	BootID        string                  `json:"boot_id,omitempty"`        // boot the alerts belong to
@@ -207,6 +206,23 @@ func (s *store) get(chat, id int64) (tracked, bool) {
 	return tracked{}, false
 }
 
+// showing returns the newest message of the chat (panel or window) that
+// shows path.
+func (s *store) showing(chat int64, path string) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var id int64
+	if p, ok := s.st.Panels[chatKey(chat)]; ok && p.Path == path {
+		id = p.ID
+	}
+	for _, t := range s.st.Messages {
+		if t.Chat == chat && t.Kind == kindTemp && t.Path == path && t.ID > id {
+			id = t.ID
+		}
+	}
+	return id, id != 0
+}
+
 // touch moves a message's deadline (and records its current view).
 func (s *store) touch(chat, id, deadline int64, path string) {
 	s.mu.Lock()
@@ -277,19 +293,6 @@ func (s *store) panelsToReset(now time.Time) map[int64]panelState {
 		}
 	}
 	return out
-}
-
-func (s *store) widgetsOff(now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return now.Unix() < s.st.WidgetsOffUntil
-}
-
-func (s *store) setWidgetsOff(until time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.st.WidgetsOffUntil = until.Unix()
-	s.saveLocked()
 }
 
 // ── Spool ──────────────────────────────────────────────────

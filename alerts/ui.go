@@ -12,14 +12,13 @@ import (
 // Message lifecycle:
 //   - panel:  one per chat, opened by /start; buttons edit it in place; after
 //     MESSAGE_TTL without taps it resets itself to the menu.
-//   - temp:   a view opened by a typed command (or the chart widget); deleted
+//   - temp:   a view opened by a typed command; deleted
 //     MESSAGE_TTL after its last tap.
 //   - result: an action result with a countdown line, deleted at zero.
 //   - alert:  pushed by the daemon, kept (ALERT_TTL=0) with a Dismiss button.
 
 const (
 	countdownEvery = 10 * time.Second
-	widgetsOffFor  = 6 * time.Hour
 	keptFor        = 48 * time.Hour // bots can't delete older messages anyway
 	maxAlertUnits  = 3800           // split alert batches below Telegram's 4096
 )
@@ -390,55 +389,4 @@ func (d *daemon) ttlTick(ctx context.Context, now time.Time) time.Time {
 		}
 	}
 	return time.Time{}
-}
-
-// ── Widgets ────────────────────────────────────────────────
-
-func (d *daemon) widgetsAvailable() bool {
-	return !d.store.widgetsOff(time.Now())
-}
-
-// sendChart sends the interactive chart as a temporary message. If Telegram
-// refuses widgets, that is remembered for widgetsOffFor and the view falls
-// back to text charts.
-func (d *daemon) sendChart(ctx context.Context, cq *CallbackQuery, rng string) {
-	chat := cq.Message.Chat
-	v := viewer{chat: chat, user: cq.From.ID}
-	if chat.Type != "private" {
-		d.answer(ctx, cq, "Interactive charts work only in a private chat with the bot.", true)
-		return
-	}
-	spec, _ := findRange(rng)
-	if !d.widgetsAvailable() {
-		d.answer(ctx, cq, "Interactive charts are not available right now; showing text charts.", true)
-		_ = d.showIn(ctx, v, cq.Message.MessageID, "stats:"+spec.Name)
-		return
-	}
-	s := loadSeries(d.cfg.MetricsDir, spec, time.Now())
-	m, err := d.ui.SendWidget(ctx, map[string]interface{}{
-		"chat_id":       chat.ID,
-		"html":          widgetHTML,
-		"width":         widgetWidth,
-		"height":        widgetHeight,
-		"chat_data":     encodePayload(d.cfg.ServerName, s),
-		"caption":       statsCaption(s),
-		"parse_mode":    "HTML",
-		"allow_queries": true,
-		"reply_markup":  closeKeyboard("✕ Close"),
-	})
-	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.Code >= 400 && apiErr.Code < 500 && apiErr.Code != 429 {
-			d.store.setWidgetsOff(time.Now().Add(widgetsOffFor))
-			log.Printf("sendWidget: %v (widgets off for %s)", err, widgetsOffFor)
-			d.answer(ctx, cq, "Telegram doesn't allow chart widgets for this bot yet. Text charts it is.", true)
-			_ = d.showIn(ctx, v, cq.Message.MessageID, "stats:"+spec.Name)
-			return
-		}
-		d.answer(ctx, cq, "▲ "+shortErr(err), true)
-		return
-	}
-	d.store.track(tracked{Chat: chat.ID, ID: m.MessageID, Kind: kindTemp, Deadline: d.deadline(d.cfg.MessageTTL)})
-	d.answer(ctx, cq, "", false)
-	d.noteInteraction(chat, cq.Message.MessageID, "stats:"+spec.Name, 0)
 }

@@ -76,7 +76,7 @@ func TestDiskHysteresis(t *testing.T) {
 		t.Error("89% must not alert")
 	}
 	ps := diskProblems(disk(90), 90, active)
-	if len(ps) != 1 || ps[0].Alert != "▲ <b>Disk is almost full</b>\n<code>/data · 90% used · 1.0G free</code>" {
+	if len(ps) != 1 || ps[0].Alert != "▲ <b>Disk is almost full</b>\n<code>/data · 90% used · 1GB free</code>" {
 		t.Fatalf("90%%: %+v", ps)
 	}
 	active[ps[0].Key] = ps[0]

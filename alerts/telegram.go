@@ -129,16 +129,6 @@ type CallbackQuery struct {
 	Data    string   `json:"data"`
 }
 
-// WidgetQuery is sent when a widget calls TelegramWidget.request(data).
-type WidgetQuery struct {
-	ID        string `json:"id"`
-	From      User   `json:"from"`
-	Chat      *Chat  `json:"chat"`
-	MessageID int64  `json:"message_id"`
-	ChatType  string `json:"chat_type"`
-	Data      string `json:"data"`
-}
-
 type Update struct {
 	backlog bool // fetched in the first batch after a start
 
@@ -148,7 +138,6 @@ type Update struct {
 	ChannelPost   *Message           `json:"channel_post"`
 	MyChatMember  *ChatMemberUpdated `json:"my_chat_member"`
 	CallbackQuery *CallbackQuery     `json:"callback_query"`
-	WidgetQuery   *WidgetQuery       `json:"widget_query"`
 }
 
 type BotCommand struct {
@@ -345,16 +334,6 @@ func (t *Telegram) AnswerCallback(ctx context.Context, id, text string, alert bo
 		params["show_alert"] = alert
 	}
 	return t.callRetry(ctx, "answerCallbackQuery", params, nil)
-}
-
-func (t *Telegram) SendWidget(ctx context.Context, params map[string]interface{}) (Message, error) {
-	var m Message
-	err := t.callRetry(ctx, "sendWidget", params, &m)
-	return m, err
-}
-
-func (t *Telegram) AnswerWidgetQuery(ctx context.Context, id, data string) error {
-	return t.callRetry(ctx, "answerWidgetQuery", map[string]interface{}{"widget_query_id": id, "data": data}, nil)
 }
 
 func (t *Telegram) GetMe(ctx context.Context) (User, error) {

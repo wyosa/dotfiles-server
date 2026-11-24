@@ -111,9 +111,6 @@ func TestIsAdmin(t *testing.T) {
 			t.Errorf("isAdmin(%d, %s) != %v", c.user, c.chatType, c.want)
 		}
 	}
-	if !cfg.canQuery(42) || !cfg.canQuery(7) || cfg.canQuery(8) {
-		t.Error("canQuery")
-	}
 }
 
 func TestParsers(t *testing.T) {
@@ -122,7 +119,7 @@ func TestParsers(t *testing.T) {
 	if !reflect.DeepEqual(ps, want) {
 		t.Errorf("parsePS = %+v", ps)
 	}
-	if tbl := strings.Join(procTable(ps), "\n"); !strings.Contains(tbl, "dockerd") || !strings.Contains(tbl, "84.0M") {
+	if tbl := strings.Join(procTable(ps), "\n"); !strings.Contains(tbl, "dockerd") || !strings.Contains(tbl, "84MB") {
 		t.Errorf("table:\n%s", tbl)
 	}
 
@@ -164,5 +161,23 @@ func TestChunkButtons(t *testing.T) {
 	}
 	if keyboard(nil, nil) != nil {
 		t.Error("empty keyboard must be nil")
+	}
+}
+
+func TestParseSystemdTime(t *testing.T) {
+	got, ok := parseSystemdTime("Tue 2026-11-24 03:00:00 UTC")
+	if !ok || !got.Equal(time.Date(2026, 11, 24, 3, 0, 0, 0, time.UTC)) {
+		t.Errorf("parseSystemdTime = %v %v", got, ok)
+	}
+	if _, ok := parseSystemdTime("n/a"); ok {
+		t.Error("n/a parsed")
+	}
+}
+
+func TestConfirmFooter(t *testing.T) {
+	d, _ := newTestDaemon(t, &Config{ChatID: 42, ActionsAllowed: true})
+	text, _ := d.confirmView(action{kind: actReboot}, "0123456789abcdef", "")
+	if !strings.HasSuffix(text, "\n\n<i>expires in 2 min</i>") {
+		t.Errorf("confirm = %q", text)
 	}
 }

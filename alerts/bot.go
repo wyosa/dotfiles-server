@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -19,7 +20,7 @@ const (
 
 // allowedUpdates: what the daemon handles. Telegram remembers the last list
 // (also the one `chats` sends) until the next getUpdates changes it.
-var allowedUpdates = []string{"message", "callback_query", "widget_query", "my_chat_member"}
+var allowedUpdates = []string{"message", "callback_query", "my_chat_member"}
 
 // chatsUpdates: `chats` also looks at edits and channel posts to find chats.
 var chatsUpdates = []string{"message", "edited_message", "channel_post", "callback_query", "my_chat_member"}
@@ -59,8 +60,8 @@ func (d *daemon) goTask(f func()) {
 	}()
 }
 
-// pollCommands answers bot commands, buttons and widget queries from the
-// configured chat only.
+// pollCommands answers bot commands and buttons from the configured chat
+// only.
 func (d *daemon) pollCommands(ctx context.Context) {
 	sem := make(chan struct{}, maxHandlers)
 	var offset int64
@@ -124,10 +125,6 @@ func (d *daemon) pollCommands(ctx context.Context) {
 			}
 			u := u
 			u.backlog = backlog
-			if u.WidgetQuery != nil { // must be answered within 15 s: don't queue
-				d.goTask(func() { d.handleUpdate(ctx, u) })
-				continue
-			}
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
@@ -147,8 +144,6 @@ func (d *daemon) handleUpdate(ctx context.Context, u Update) {
 		d.handleMessage(ctx, u.Message, u.backlog)
 	case u.CallbackQuery != nil:
 		d.handleCallback(ctx, u.CallbackQuery)
-	case u.WidgetQuery != nil:
-		d.handleWidgetQuery(ctx, u.WidgetQuery)
 	case u.MyChatMember != nil:
 		d.handleMembership(ctx, u.MyChatMember)
 	}
@@ -208,20 +203,27 @@ func (d *daemon) handleMessage(ctx context.Context, m *Message, backlog bool) {
 		d.logForeign(m.Chat.ID, "ignoring messages from chat %d (%s %s)", m.Chat.ID, m.Chat.Type, m.Chat.displayName())
 		return
 	}
-	cmd, target, args := parseCommand(m.Text)
-	if !knownCommands[cmd] || (target != "" && !strings.EqualFold(target, d.botUser)) {
-		return
-	}
 	var userID int64
 	if m.From != nil {
 		userID = m.From.ID
 	}
+	// Only the backlog fetched right after a start is filtered by age, so a
+	// clock that is ahead doesn't drop every command.
+	stale := backlog && m.Date > 0 && time.Since(time.Unix(m.Date, 0)) > commandMaxAge
+	if !strings.HasPrefix(strings.TrimSpace(m.Text), "/") {
+		if !stale && d.mayUse(m.Chat, userID) {
+			d.handleText(ctx, m.Chat, userID, m.MessageID, m.Text)
+		}
+		return
+	}
+	cmd, target, args := parseCommand(m.Text)
+	if !knownCommands[cmd] || (target != "" && !strings.EqualFold(target, d.botUser)) {
+		return
+	}
 	if !d.mayUse(m.Chat, userID) {
 		return
 	}
-	// Only the backlog fetched right after a start is filtered by age, so a
-	// clock that is ahead doesn't drop every command.
-	if backlog && m.Date > 0 && time.Since(time.Unix(m.Date, 0)) > commandMaxAge {
+	if stale {
 		log.Printf("ignoring stale command %s", cmd)
 		return
 	}
@@ -275,6 +277,34 @@ func (d *daemon) handleMessage(ctx context.Context, m *Message, backlog bool) {
 	}
 }
 
+// handleText: an address sent while Bans is open asks to unban it, and the
+// Bans message turns into the confirmation (back to Bans afterwards). Any
+// other text is left alone.
+func (d *daemon) handleText(ctx context.Context, chat Chat, userID, msgID int64, text string) {
+	ip := strings.TrimSpace(text)
+	if net.ParseIP(ip) == nil {
+		return
+	}
+	id, ok := d.store.showing(chat.ID, "bans")
+	if !ok {
+		return
+	}
+	_ = d.ui.DeleteMessage(ctx, chat.ID, msgID) // keep the chat clean, like commands
+	a := action{kind: actUnban, arg: ip}
+	extra, refusal := d.askable(ctx, a, userID, chat.Type)
+	if refusal != "" {
+		d.sendNotice(ctx, chat, esc(refusal))
+		return
+	}
+	nonce, expires := d.pending.add(a, userID, "bans", time.Now())
+	text, kb := d.confirmView(a, nonce, extra)
+	if err := d.ui.EditMessage(ctx, chat.ID, id, text, kb); err != nil && !errors.Is(err, errNotModified) {
+		log.Printf("unban confirmation: %v", err)
+		return
+	}
+	d.noteInteraction(chat, id, "bans", expires.Unix())
+}
+
 // commandPath maps a typed command to its view.
 func commandPath(cmd, arg string) string {
 	switch cmd {
@@ -322,8 +352,6 @@ func (d *daemon) handleCallback(ctx context.Context, cq *CallbackQuery) {
 			return
 		}
 		d.closeMessage(ctx, cq)
-	case "w":
-		d.sendChart(ctx, cq, arg)
 	default:
 		d.answer(ctx, cq, "This button is outdated. Send /start for a fresh panel.", true)
 	}
