@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -194,5 +196,50 @@ func TestRAMSize(t *testing.T) {
 	}
 	if got := compactSize(1.8 * (1 << 40)); got != "1.8TB" {
 		t.Errorf("compactSize = %q", got)
+	}
+}
+
+// The disk under "/" (or, in a container, under its first real mount) is an
+// SSD when it doesn't rotate or takes TRIM; a virtual disk without TRIM is
+// unknown, a physical rotating one an HDD.
+func TestDiskKind(t *testing.T) {
+	sys := t.TempDir()
+	disk := func(name, rotational, discard string, parts ...string) {
+		dev := filepath.Join(sys, "devices", name)
+		if err := os.MkdirAll(filepath.Join(dev, "queue"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(dev, "queue", "rotational"), []byte(rotational+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dev, "queue", "discard_max_bytes"), []byte(discard+"\n"), 0o644)
+		_ = os.Symlink(dev, filepath.Join(sys, name))
+		for _, p := range parts {
+			_ = os.MkdirAll(filepath.Join(dev, p), 0o755)
+			_ = os.WriteFile(filepath.Join(dev, p, "partition"), []byte("1\n"), 0o644)
+			_ = os.Symlink(filepath.Join(dev, p), filepath.Join(sys, p))
+		}
+	}
+	disk("vdb", "1", "2199023255040", "vdb1")
+	disk("vda", "1", "0", "vda1")
+	disk("sda", "1", "0", "sda2")
+	disk("nvme0n1", "0", "2199023255040", "nvme0n1p2")
+	old := sysBlock
+	sysBlock = sys
+	defer func() { sysBlock = old }()
+	for dev, want := range map[string]string{
+		"/dev/vdb1": "SSD", "/dev/vda1": "", "/dev/sda2": "HDD", "/dev/nvme0n1p2": "SSD", "/dev/nvme0n1": "SSD", "/dev/sdz9": "", "": "",
+	} {
+		if got := diskKind(dev); got != want {
+			t.Errorf("diskKind(%q) = %q, want %q", dev, got, want)
+		}
+	}
+	container := parseMounts("overlay / overlay rw 0 0\nproc /proc proc rw 0 0\n/dev/vdb1 /etc/hosts btrfs rw 0 0\n")
+	if got := rootDevice(container); got != "/dev/vdb1" {
+		t.Errorf("container root = %q", got)
+	}
+	if got := rootDevice(parseMounts("/dev/sda2 / ext4 rw 0 0\n/dev/sdb1 /data ext4 rw 0 0\n")); got != "/dev/sda2" {
+		t.Errorf("root = %q", got)
+	}
+	if got := rootDevice(parseMounts("rpool/ROOT/ubuntu / zfs rw 0 0\n")); got != "" {
+		t.Errorf("zfs root = %q", got)
 	}
 }

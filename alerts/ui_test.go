@@ -94,7 +94,7 @@ func TestTTLTickAfterRestart(t *testing.T) {
 		t.Fatalf("deleted = %v", dels)
 	}
 	edits := f.calls("editMessageText")
-	if len(edits) != 1 || edits[0]["message_id"].(float64) != 10 || !strings.HasPrefix(edits[0]["text"].(string), serverIcon+" <b>srv</b> (") {
+	if len(edits) != 1 || edits[0]["message_id"].(float64) != 10 || !strings.HasPrefix(edits[0]["text"].(string), serverIcon+" <b>") {
 		t.Fatalf("panel reset = %v", edits)
 	}
 	if p, _ := d.store.panel(42); p.Path != rootPath || p.Reset != 0 {

@@ -51,9 +51,13 @@ func (d *daemon) actionButton(text string, a action) (InlineButton, bool) {
 // ── Menu ───────────────────────────────────────────────────
 
 func (d *daemon) viewMenu(ctx context.Context, r viewReq) view {
-	// "🖥️ test-server (Ryzen 7 7800X3D / 12 cores / 4GB RAM / 512GB)": the
-	// state lives in Status, Graphs and the alerts.
-	text := serverIcon + " <b>" + esc(d.cfg.ServerName) + "</b> (" + esc(serverSpecs()) + ")"
+	// "🖥️ 203.0.113.5 / Ryzen 7 7800X3D / 12 cores / 4GB RAM / 512GB SSD":
+	// the state lives in Status, Graphs and the alerts.
+	id := serverIP()
+	if id == "" {
+		id = d.cfg.ServerName
+	}
+	text := serverIcon + " <b>" + esc(id) + "</b> / " + esc(strings.Join(serverSpecs(), " / "))
 	buttons := []InlineButton{button("◉ Status", "v:status"), button("∿ Graphs", "v:stats"), button("≡ Top", "v:top"), button("◈ Services", "v:svc")}
 	if hasCommand("docker") {
 		buttons = append(buttons, button("⊞ Docker", "v:docker"))

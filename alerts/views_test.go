@@ -12,13 +12,17 @@ import (
 	"time"
 )
 
-// The menu is the server's name and what it is.
+// The menu is the server: its address and what it is.
 func TestMenuText(t *testing.T) {
 	d, _ := newTestDaemon(t, &Config{ChatID: 42})
 	text, _, _ := d.render(context.Background(), "menu", rootPath, viewer{chat: privateChat, user: 42})
-	want := serverIcon + " <b>srv</b> (" + cpuModel() + " / " + plural(runtime.NumCPU(), "core")
-	if !strings.HasPrefix(text, want) || !strings.HasSuffix(text, ")") || strings.Contains(text, "\n") {
-		t.Errorf("menu = %q, want %q…)", text, want)
+	id := serverIP()
+	if id == "" {
+		id = "srv"
+	}
+	want := serverIcon + " <b>" + id + "</b> / " + cpuModel() + " / " + plural(runtime.NumCPU(), "core")
+	if !strings.HasPrefix(text, want) || strings.Contains(text, "\n") || strings.Contains(text, "(") {
+		t.Errorf("menu = %q, want %q…", text, want)
 	}
 }
 

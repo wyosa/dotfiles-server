@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -495,10 +497,78 @@ func installedRAM(memTotal float64) float64 {
 	return memTotal
 }
 
-// serverSpecs is what the server is, for the menu title:
-// "Ryzen 7 7800X3D / 12 cores / 4GB RAM / 512GB" (the disk is the root
-// filesystem). Parts that can't be read are left out.
-func serverSpecs() string {
+// serverIP is the address the server reaches the Internet from: the source
+// of its default route (dialing UDP sends nothing). Without a route, the
+// first non-loopback IPv4; "" when there is none.
+func serverIP() string {
+	if c, err := net.Dial("udp", "1.1.1.1:53"); err == nil {
+		defer c.Close()
+		if a, ok := c.LocalAddr().(*net.UDPAddr); ok && !a.IP.IsLoopback() {
+			return a.IP.String()
+		}
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
+			return n.IP.String()
+		}
+	}
+	return ""
+}
+
+var sysBlock = "/sys/class/block" // a variable for tests
+
+// rootDevice is the block device "/" lives on: the device of "/", or, when
+// "/" is overlay (a container), of the first real filesystem mounted in.
+func rootDevice(mounts []mountEntry) string {
+	for _, m := range mounts {
+		if m.Mount == "/" && strings.HasPrefix(m.Device, "/dev/") {
+			return m.Device
+		}
+	}
+	for _, m := range mounts {
+		if realFS[m.FSType] && strings.HasPrefix(m.Device, "/dev/") {
+			return m.Device
+		}
+	}
+	return ""
+}
+
+// diskKind tells "SSD" from "HDD" for a block device: an SSD doesn't rotate
+// or accepts TRIM; virtual disks (vda, xvda) claim to rotate even on flash,
+// so without TRIM they stay unknown (""), like anything unreadable.
+func diskKind(device string) string {
+	if device == "" {
+		return ""
+	}
+	if p, err := filepath.EvalSymlinks(device); err == nil {
+		device = p // /dev/mapper/vg-root → /dev/dm-0
+	}
+	name := filepath.Base(device)
+	dir := filepath.Join(sysBlock, name)
+	if fileExists(filepath.Join(dir, "partition")) {
+		if p, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = filepath.Dir(p) // vdb1 → vdb: only whole disks have queue/
+		}
+	}
+	read := func(f string) string {
+		data, _ := os.ReadFile(filepath.Join(dir, "queue", f))
+		return strings.TrimSpace(string(data))
+	}
+	rotational, discard := read("rotational"), read("discard_max_bytes")
+	switch {
+	case rotational == "0", discard != "" && discard != "0":
+		return "SSD"
+	case rotational == "1" && !strings.HasPrefix(name, "vd") && !strings.HasPrefix(name, "xvd"):
+		return "HDD"
+	}
+	return ""
+}
+
+// serverSpecs is what the server is, for the menu title: "Ryzen 7 7800X3D",
+// "12 cores", "4GB RAM", "512GB SSD" (the root filesystem). Parts that
+// can't be read are left out.
+func serverSpecs() []string {
 	parts := []string{cpuModel(), plural(runtime.NumCPU(), "core")}
 	if data, err := os.ReadFile(procMeminfo); err == nil {
 		if total, _, err := parseMeminfo(string(data)); err == nil {
@@ -506,7 +576,13 @@ func serverSpecs() string {
 		}
 	}
 	if d, err := diskUsage("/"); err == nil {
-		parts = append(parts, compactSize(float64(d.Total)))
+		disk := compactSize(float64(d.Total))
+		if data, err := os.ReadFile(procMounts); err == nil {
+			if kind := diskKind(rootDevice(parseMounts(string(data)))); kind != "" {
+				disk += " " + kind
+			}
+		}
+		parts = append(parts, disk)
 	}
-	return strings.Join(parts, " / ")
+	return parts
 }
