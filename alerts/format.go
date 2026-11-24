@@ -152,8 +152,11 @@ func readerDate(t time.Time) string {
 }
 
 var (
-	tagRe       = regexp.MustCompile(`<(/?)([a-zA-Z0-9-]+)[^>]*>`)
-	anyTagRe    = regexp.MustCompile(`<[^>]*>`)
+	tagRe    = regexp.MustCompile(`<(/?)([a-zA-Z0-9-]+)[^>]*>`)
+	anyTagRe = regexp.MustCompile(`<[^>]*>`)
+)
+
+const (
 	ellipsis    = "…"
 	closeBudget = 100 // room for "…" and closing tags
 )

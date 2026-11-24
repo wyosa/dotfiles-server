@@ -500,7 +500,7 @@ func TestAlertBatchesSplit(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		items = append(items, alert("✗", "A service has failed", fmt.Sprintf("service-number-%02d-with-a-long-name.service", i), "/logs x"))
 	}
-	if err := d.postAlert(context.Background(), items...); err != nil {
+	if sent, err := d.postAlert(context.Background(), items...); err != nil || sent != len(items) {
 		t.Fatal(err)
 	}
 	sends := f.calls("sendMessage")

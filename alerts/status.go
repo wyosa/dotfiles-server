@@ -29,8 +29,7 @@ type statusInfo struct {
 	Units    []string
 	UnitsErr error
 
-	Reboot     bool
-	RebootPkgs []string
+	Reboot bool
 
 	HasDocker                  bool
 	DockerRunning, DockerTotal int
@@ -58,7 +57,7 @@ func collectStatus(ctx context.Context) statusInfo {
 	}
 	s.Disks, s.DiskErr = listDisks()
 	s.Units, s.UnitsErr = failedUnits(ctx)
-	s.Reboot, s.RebootPkgs, _ = rebootRequired()
+	s.Reboot, _, _ = rebootRequired()
 	if s.HasDocker = hasCommand("docker"); s.HasDocker {
 		s.DockerRunning, s.DockerTotal, s.DockerErr = dockerCounts(ctx)
 	}
@@ -192,8 +191,8 @@ func parseSSHPosture(out string) string {
 	return "keys only"
 }
 
-// renderStatus renders the status table: a <pre> block for Telegram, plain
-// text for the CLI.
+// renderStatus renders the status table: a table() for Telegram, plain text
+// for the CLI.
 func renderStatus(s statusInfo, f textFmt, diskThreshold int) string {
 	var lines []string
 	for _, r := range statusRows(s, diskThreshold) {

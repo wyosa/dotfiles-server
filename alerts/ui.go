@@ -74,26 +74,23 @@ func (d *daemon) openPanel(ctx context.Context, v viewer) {
 	d.store.setPanel(v.chat.ID, panelState{ID: m.MessageID, Path: rootPath, ChatType: v.chat.Type})
 }
 
-// openTemp opens path as a window: a temporary message rooted at path.
+// openTemp opens path (a view of commandPath) as a window: a temporary
+// message rooted at path.
 func (d *daemon) openTemp(ctx context.Context, v viewer, path string) {
-	text, kb, ok := d.render(ctx, path, path, v)
-	if !ok {
-		path = "help"
-		text, kb, _ = d.render(ctx, path, path, v)
-	}
-	d.sendTemp(ctx, v.chat, path, path, text, kb, 0)
+	text, kb, _ := d.render(ctx, path, path, v)
+	d.sendTemp(ctx, v.chat, path, text, kb, 0)
 }
 
-// sendTemp sends a temporary message showing path inside a window rooted at
-// root; path and root are "" for standalone confirmations and notices. It
-// lives MESSAGE_TTL, and at least until minDeadline (an open confirmation).
-func (d *daemon) sendTemp(ctx context.Context, chat Chat, path, root, text string, kb *InlineKeyboard, minDeadline int64) {
+// sendTemp sends a temporary message showing path, the root of its window;
+// path is "" for standalone confirmations and notices. It lives MESSAGE_TTL,
+// and at least until minDeadline (an open confirmation).
+func (d *daemon) sendTemp(ctx context.Context, chat Chat, path, text string, kb *InlineKeyboard, minDeadline int64) {
 	m, err := d.ui.Send(ctx, chat.ID, text, kb)
 	if err != nil {
 		log.Printf("send: %v", err)
 		return
 	}
-	d.store.track(tracked{Chat: chat.ID, ID: m.MessageID, Kind: kindTemp, Path: path, Root: root, Deadline: d.lifetime(minDeadline)})
+	d.store.track(tracked{Chat: chat.ID, ID: m.MessageID, Kind: kindTemp, Path: path, Root: path, Deadline: d.lifetime(minDeadline)})
 }
 
 // lifetime is the deadline after a tap: MESSAGE_TTL from now, but never
@@ -117,11 +114,7 @@ func (d *daemon) windowOf(chat, id int64) window {
 		return window{path: p.Path, root: rootPath}
 	}
 	if t, ok := d.store.get(chat, id); ok && t.Kind == kindTemp {
-		root := t.Root
-		if root == "" {
-			root = t.Path // state written before roots existed
-		}
-		return window{path: t.Path, root: root, standalone: t.Path == "" && t.Root == ""}
+		return window{path: t.Path, root: t.Root, standalone: t.Root == ""}
 	}
 	return window{root: rootPath} // unknown, e.g. a panel older than 48 h
 }
@@ -131,12 +124,13 @@ func (d *daemon) messagePath(chat, id int64) string {
 	return d.windowOf(chat, id).path
 }
 
-// noteInteraction records that a message now shows path and extends its
-// life (at least until minDeadline, e.g. while a confirmation is open).
-func (d *daemon) noteInteraction(chat Chat, id int64, path string, minDeadline int64) {
+// noteInteraction records that a message now shows path to v and extends
+// its life (at least until minDeadline, e.g. while a confirmation is open).
+func (d *daemon) noteInteraction(v viewer, id int64, path string, minDeadline int64) {
+	chat := v.chat
 	if p, ok := d.store.panel(chat.ID); ok && p.ID == id {
 		// After MESSAGE_TTL without taps the panel goes back to a fresh menu.
-		p.Path, p.ChatType, p.Reset = path, chat.Type, d.lifetime(minDeadline)
+		p.Path, p.ChatType, p.User, p.Reset = path, chat.Type, v.user, d.lifetime(minDeadline)
 		p.Version++
 		d.store.setPanel(chat.ID, p)
 		return
@@ -154,7 +148,7 @@ func (d *daemon) showIn(ctx context.Context, v viewer, id int64, path string) er
 	}
 	err := d.ui.EditMessage(ctx, v.chat.ID, id, text, kb)
 	if err == nil || errors.Is(err, errNotModified) {
-		d.noteInteraction(v.chat, id, path, 0)
+		d.noteInteraction(v, id, path, 0)
 	}
 	return err
 }
@@ -177,7 +171,7 @@ func (d *daemon) navigate(ctx context.Context, cq *CallbackQuery, path string) {
 	err := d.showIn(ctx, v, cq.Message.MessageID, path)
 	if answered {
 		if err != nil && !errors.Is(err, errNotModified) {
-			log.Printf("navigate %s: %v", path, err)
+			log.Printf("navigate %q: %v", path, err)
 		}
 		return
 	}
@@ -189,7 +183,7 @@ func (d *daemon) navigate(ctx context.Context, cq *CallbackQuery, path string) {
 	case errors.Is(err, errUnknownView):
 		d.answer(ctx, cq, "This button is outdated. Send /start for a fresh panel.", true)
 	default:
-		log.Printf("navigate %s: %v", path, err)
+		log.Printf("navigate %q: %v", path, err)
 		d.answer(ctx, cq, "▲ Could not update the message: "+shortErr(err), true)
 	}
 }
@@ -266,18 +260,19 @@ func (d *daemon) postResult(ctx context.Context, r result) {
 
 // postAlert pushes alert items ("headline\ndetails") with a Dismiss button;
 // they are deleted only when ALERT_TTL is set. Large batches are split so
-// nothing is cut off.
-func (d *daemon) postAlert(ctx context.Context, items ...string) error {
+// nothing is cut off; sent is how many items went out before an error.
+func (d *daemon) postAlert(ctx context.Context, items ...string) (sent int, err error) {
 	for _, chunk := range chunkAlerts(items, maxAlertUnits) {
 		m, err := d.tg.Send(ctx, d.cfg.ChatID, alertText(chunk...), closeKeyboard("✕ Dismiss"))
 		if err != nil {
-			return err
+			return sent, err
 		}
+		sent += len(chunk)
 		if d.cfg.AlertTTL > 0 {
 			d.store.track(tracked{Chat: d.cfg.ChatID, ID: m.MessageID, Kind: kindAlert, Deadline: d.deadline(d.cfg.AlertTTL)})
 		}
 	}
-	return nil
+	return sent, nil
 }
 
 // chunkAlerts groups items into messages of at most limit UTF-16 units.
@@ -335,7 +330,7 @@ func rateLimit(err error, now time.Time) time.Time {
 }
 
 func (d *daemon) ttlTick(ctx context.Context, now time.Time) time.Time {
-	d.store.importSpool(d.cfg.StateDir)
+	d.store.importSpool(d.cfg.StateDir, d.cfg.ChatID)
 	d.store.prune(now, keptFor)
 
 	for _, t := range d.store.due(now) {
@@ -374,7 +369,7 @@ func (d *daemon) ttlTick(ctx context.Context, now time.Time) time.Time {
 		}
 		if cur.Version != p.Version {
 			// A tap landed during the reset edit: show its view again.
-			_ = d.showIn(ctx, viewer{chat: v.chat}, cur.ID, cur.Path)
+			_ = d.showIn(ctx, viewer{chat: v.chat, user: cur.User}, cur.ID, cur.Path)
 			continue
 		}
 		cur.Path, cur.Reset = rootPath, 0

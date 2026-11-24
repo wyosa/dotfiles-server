@@ -112,7 +112,7 @@ func TestRenderStatusPlain(t *testing.T) {
 		MemTotal: 4 << 30, MemAvail: 1 << 30,
 		Disks:  []Disk{{Mount: "/", Total: 200 << 30, Used: 190 << 30, Avail: 10 << 30, UsedPct: 95}},
 		Units:  []string{"a<b>.service"},
-		Reboot: true, RebootPkgs: []string{"linux-image"},
+		Reboot: true,
 		HasF2B: true, F2B: fail2banInfo{Current: 1, Total: 9},
 	}
 	plain := renderStatus(s, plainFmt, 90)
@@ -241,5 +241,33 @@ func TestDiskKind(t *testing.T) {
 	}
 	if got := rootDevice(parseMounts("rpool/ROOT/ubuntu / zfs rw 0 0\n")); got != "" {
 		t.Errorf("zfs root = %q", got)
+	}
+}
+
+// Systemd escapes ("\x2d") are part of real unit names; a leading "-" or a
+// shell character is not.
+func TestValidUnit(t *testing.T) {
+	for u, want := range map[string]bool{
+		`systemd-fsck@dev-disk-by\x2duuid-1234.service`: true, `mnt-data\x20disk.mount`: true, "nginx.service": true,
+		"-nginx.service": false, "nginx;reboot": false, "a b.service": false, "": false,
+	} {
+		if got := validUnit(u); got != want {
+			t.Errorf("validUnit(%q) = %v", u, got)
+		}
+	}
+}
+
+// Command output keeps only its end beyond the limit.
+func TestTailBuffer(t *testing.T) {
+	b := &tailBuffer{max: 5}
+	for _, p := range []string{"ab", "cd", "efg", "h"} {
+		_, _ = b.Write([]byte(p))
+	}
+	if got := b.String(); got != "defgh" {
+		t.Errorf("tail = %q", got)
+	}
+	_, _ = b.Write([]byte("0123456789"))
+	if got := b.String(); got != "56789" {
+		t.Errorf("big write = %q", got)
 	}
 }

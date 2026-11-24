@@ -444,7 +444,7 @@ func TestParseCommand(t *testing.T) {
 
 func TestParseAccepted(t *testing.T) {
 	l, ok := parseAccepted("Accepted publickey for deploy from 2001:db8::5 port 51234 ssh2: ED25519 SHA256:abc")
-	if !ok || l.User != "deploy" || l.IP != "2001:db8::5" || l.Method != "publickey" || l.Port != "51234" {
+	if !ok || l.User != "deploy" || l.IP != "2001:db8::5" || l.Method != "publickey" {
 		t.Fatalf("got %+v ok=%v", l, ok)
 	}
 	if l.message() != "→ <b>New SSH login</b>\n<code>deploy from 2001:db8::5 · publickey</code>" {

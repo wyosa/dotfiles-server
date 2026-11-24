@@ -17,7 +17,8 @@ UMask=0077
 # Sandbox. The bot runs as root because it reads the journal, talks to
 # fail2ban/docker sockets and asks systemd (D-Bus) to reboot or restart units;
 # everything else is locked down. Checked against every command it runs
-# (systemctl, journalctl, docker, fail2ban-client, apt, restic, sshd -T, ps).
+# (systemctl, journalctl, docker, fail2ban-client, apt, server-backup/restic,
+# sshd -T, ps, lscpu, zpool, runuser … git for the dotfiles check).
 # No PrivateDevices: zpool needs /dev/zfs.
 NoNewPrivileges=yes
 ProtectSystem=full

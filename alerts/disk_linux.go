@@ -33,12 +33,11 @@ func listDisks() ([]Disk, error) {
 			}
 			if u, ok := pools[m.Device]; ok { // pool-wide, not one dataset's view
 				avail := u[0] - u[1]
-				disks = append(disks, Disk{Mount: m.Mount, Device: m.Device, Total: u[0], Used: u[1], Avail: avail, UsedPct: usedPercent(u[1], avail)})
+				disks = append(disks, Disk{Mount: m.Mount, Total: u[0], Used: u[1], Avail: avail, UsedPct: usedPercent(u[1], avail)})
 				continue
 			}
 		}
 		if d, err := diskUsage(m.Mount); err == nil {
-			d.Device = m.Device
 			disks = append(disks, d)
 		}
 	}
@@ -46,7 +45,6 @@ func listDisks() ([]Disk, error) {
 		// "/" is overlay in a container: not a real filesystem, but the disk
 		// the server lives on.
 		if root, err := diskUsage("/"); err == nil {
-			root.Device = "/"
 			disks = append([]Disk{root}, disks...)
 		}
 	}

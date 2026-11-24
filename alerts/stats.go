@@ -18,8 +18,6 @@ const (
 	chartLabel  = 4    // top of the scale left of the chart: "100%", "5.3G"
 	chartAxis   = "▕"  // between the scale and the data
 	minPctSpan  = 10.0 // percentage points: small wobbles stay small
-
-	chartLineMax = chartLabel + 1 + chartWidth
 )
 
 // resample stretches or reduces vals to exactly width points, keeping the

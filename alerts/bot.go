@@ -175,7 +175,7 @@ func (d *daemon) handleMembership(ctx context.Context, m *ChatMemberUpdated) {
 	if s := m.NewChatMember.Status; s != "member" && s != "administrator" {
 		return
 	}
-	log.Printf("leaving %s %d (%s): not the configured chat", m.Chat.Type, m.Chat.ID, m.Chat.displayName())
+	log.Printf("leaving %s %d (%q): not the configured chat", m.Chat.Type, m.Chat.ID, m.Chat.displayName())
 	if err := d.ui.LeaveChat(ctx, m.Chat.ID); err != nil {
 		log.Printf("leaveChat %d: %v", m.Chat.ID, err)
 	}
@@ -188,11 +188,15 @@ func (d *daemon) mayUse(chat Chat, userID int64) bool {
 	return chat.Type == "private" || len(d.cfg.Admins) == 0 || d.cfg.isAdmin(userID, chat.Type)
 }
 
-// knownCommands are the commands the bot answers; anything else is ignored.
-var knownCommands = map[string]bool{
-	"/start": true, "/menu": true, "/status": true, "/stats": true, "/top": true, "/docker": true,
-	"/services": true, "/logs": true, "/updates": true, "/backup": true, "/bans": true,
-	"/unban": true, "/restart": true, "/reboot": true, "/help": true,
+// knownCommand: the bot answers the commands of its menu (botCommands) and
+// ignores anything else.
+func knownCommand(cmd string) bool {
+	for _, c := range botCommands {
+		if "/"+c.Command == cmd {
+			return true
+		}
+	}
+	return false
 }
 
 // handleMessage handles typed commands: the command message is deleted and
@@ -217,7 +221,7 @@ func (d *daemon) handleMessage(ctx context.Context, m *Message, backlog bool) {
 		return
 	}
 	cmd, target, args := parseCommand(m.Text)
-	if !knownCommands[cmd] || (target != "" && !strings.EqualFold(target, d.botUser)) {
+	if !knownCommand(cmd) || (target != "" && !strings.EqualFold(target, d.botUser)) {
 		return
 	}
 	if !d.mayUse(m.Chat, userID) {
@@ -302,7 +306,7 @@ func (d *daemon) handleText(ctx context.Context, chat Chat, userID, msgID int64,
 		log.Printf("unban confirmation: %v", err)
 		return
 	}
-	d.noteInteraction(chat, id, "bans", expires.Unix())
+	d.noteInteraction(viewer{chat: chat, user: userID}, id, "bans", expires.Unix())
 }
 
 // commandPath maps a typed command to its view.

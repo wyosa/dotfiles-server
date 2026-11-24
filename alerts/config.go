@@ -36,10 +36,9 @@ type Config struct {
 	Commands       bool // answer bot commands (getUpdates polling)
 	Interval       time.Duration
 
-	ActionsAllowed  bool    // reboot, restarts, updates, backup, unban
-	Admins          []int64 // extra user ids allowed to run actions
-	MetricsDir      string
-	MetricsInterval time.Duration
+	ActionsAllowed bool    // reboot, restarts, updates, backup, unban
+	Admins         []int64 // extra user ids allowed to run actions
+	MetricsDir     string  // STATE_DIR/metrics
 
 	StateDir   string        // panel id, deletion schedule, spool
 	MessageTTL time.Duration // bot messages are deleted after this; 0 keeps them
@@ -94,9 +93,7 @@ func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config
 	if cfg.StateDir = strings.TrimSpace(get("STATE_DIR")); cfg.StateDir == "" {
 		cfg.StateDir = defaultStateDir
 	}
-	if cfg.MetricsDir = strings.TrimSpace(get("METRICS_DIR")); cfg.MetricsDir == "" {
-		cfg.MetricsDir = filepath.Join(cfg.StateDir, "metrics")
-	}
+	cfg.MetricsDir = filepath.Join(cfg.StateDir, "metrics")
 	if cfg.ServerName == "" {
 		if cfg.ServerName, err = os.Hostname(); err != nil || cfg.ServerName == "" {
 			cfg.ServerName = "server"
@@ -126,7 +123,6 @@ func loadConfigFrom(path string, lookupEnv func(string) (string, bool)) (*Config
 	cfg.Interval = p.duration("CHECK_INTERVAL", time.Minute, minCheckInterval)
 	cfg.ActionsAllowed = p.bool("ALLOW_ACTIONS", true)
 	cfg.Admins = p.ids("TG_ADMINS")
-	cfg.MetricsInterval = p.duration("METRICS_INTERVAL", time.Minute, time.Second)
 	cfg.MessageTTL = p.ttl("MESSAGE_TTL", 2*time.Minute)
 	cfg.AlertTTL = p.ttl("ALERT_TTL", 0)
 	cfg.PingURL = p.httpURL("HC_PING_URL")
@@ -240,7 +236,7 @@ func (p *valueParser) ids(key string) []int64 {
 	var ids []int64
 	for _, f := range strings.FieldsFunc(p.get(key), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
 		id, err := strconv.ParseInt(f, 10, 64)
-		if err != nil {
+		if err != nil || id <= 0 { // 0 is the sender of messages without one
 			p.setErr(key, f, "a numeric Telegram user id")
 			return nil
 		}
@@ -256,8 +252,12 @@ func (p *valueParser) ttl(key string, def time.Duration) time.Duration {
 
 // offDuration parses a duration of at least minimum, or 0/off (returns 0).
 func (p *valueParser) offDuration(key string, def, minimum time.Duration) time.Duration {
-	switch strings.ToLower(strings.TrimSpace(p.get(key))) {
+	v := strings.ToLower(strings.TrimSpace(p.get(key)))
+	switch v {
 	case "0", "off", "no", "never":
+		return 0
+	}
+	if d, err := time.ParseDuration(v); err == nil && d == 0 { // "0s", as alerts.sh allows
 		return 0
 	}
 	return p.duration(key, def, minimum)

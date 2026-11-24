@@ -141,10 +141,23 @@ func TestSpool(t *testing.T) {
 	if err := spoolAlert(dir, tracked{Chat: 42, ID: 77, Kind: kindAlert, Deadline: 123}); err != nil {
 		t.Fatal(err)
 	}
+	// Another chat's file, and fields an alert never has, are not taken.
+	if err := spoolAlert(dir, tracked{Chat: 43, ID: 78, Kind: kindAlert, Deadline: 123}); err != nil {
+		t.Fatal(err)
+	}
+	if err := spoolAlert(dir, tracked{Chat: 42, ID: 79, Kind: kindTemp, Path: "svc/u:x/logs", Body: "<b>x</b>", Deadline: 9}); err != nil {
+		t.Fatal(err)
+	}
 	s := loadStore(dir)
-	s.importSpool(dir)
+	s.importSpool(dir, 42)
 	if tr, ok := s.get(42, 77); !ok || tr.Deadline != 123 {
 		t.Errorf("imported = %+v %v", tr, ok)
+	}
+	if _, ok := s.get(43, 78); ok {
+		t.Error("another chat's alert imported")
+	}
+	if tr, ok := s.get(42, 79); !ok || tr.Kind != kindAlert || tr.Path != "" || tr.Body != "" || tr.Deadline != 9 {
+		t.Errorf("sanitized = %+v %v", tr, ok)
 	}
 	entries, _ := os.ReadDir(filepath.Join(dir, spoolDir))
 	if len(entries) != 0 {
@@ -155,7 +168,7 @@ func TestSpool(t *testing.T) {
 func TestPostAlertAndResult(t *testing.T) {
 	d, f := newTestDaemon(t, &Config{ChatID: 42})
 	ctx := context.Background()
-	if err := d.postAlert(ctx, "→ <b>deploy</b> logged in"); err != nil {
+	if _, err := d.postAlert(ctx, "→ <b>deploy</b> logged in"); err != nil {
 		t.Fatal(err)
 	}
 	a := f.calls("sendMessage")[0]
@@ -166,7 +179,7 @@ func TestPostAlertAndResult(t *testing.T) {
 		t.Error("alerts are kept by default")
 	}
 	d.cfg.AlertTTL = time.Minute
-	_ = d.postAlert(ctx, "x")
+	_, _ = d.postAlert(ctx, "x")
 	if len(d.store.st.Messages) != 1 || d.store.st.Messages[0].Kind != kindAlert {
 		t.Error("ALERT_TTL must schedule deletion")
 	}

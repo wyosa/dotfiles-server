@@ -27,8 +27,7 @@ type view struct {
 type viewReq struct {
 	path   string
 	params []string // the parameter of each segment ("" when none)
-	chat   Chat
-	logs   bool // the viewer may read logs (always in the private chat; admins in groups)
+	logs   bool     // the viewer may read logs (always in the private chat; admins in groups)
 }
 
 // param returns the parameter of segment i.
@@ -47,25 +46,21 @@ type route struct {
 	slow      bool // may take long: answer the tap before rendering
 }
 
-var routes map[string]route
-
-func init() { // in init: views call d.render, which reads routes
-	routes = map[string]route{
-		"menu":          {render: (*daemon).viewMenu, refresh: true, joinNav: true},
-		"status":        {render: (*daemon).viewStatus, refresh: true},
-		"stats":         {render: (*daemon).viewStats, refresh: true},
-		"top":           {render: (*daemon).viewTop, refresh: true},
-		"docker":        {render: (*daemon).viewDocker, refresh: true},
-		"docker/c":      {render: (*daemon).viewContainer, refresh: true},
-		"docker/c/logs": {render: (*daemon).viewContainerLogs, refresh: true, adminOnly: true},
-		"svc":           {render: (*daemon).viewServices, refresh: true},
-		"svc/u":         {render: (*daemon).viewUnit, refresh: true},
-		"svc/u/logs":    {render: (*daemon).viewUnitLogs, refresh: true, adminOnly: true},
-		"updates":       {render: (*daemon).viewUpdates, refresh: true, slow: true},
-		"backup":        {render: (*daemon).viewBackup, refresh: true, slow: true},
-		"bans":          {render: (*daemon).viewBans, refresh: true},
-		"help":          {render: (*daemon).viewHelp},
-	}
+var routes = map[string]route{
+	"menu":          {render: (*daemon).viewMenu, refresh: true, joinNav: true},
+	"status":        {render: (*daemon).viewStatus, refresh: true},
+	"stats":         {render: (*daemon).viewStats, refresh: true},
+	"top":           {render: (*daemon).viewTop, refresh: true},
+	"docker":        {render: (*daemon).viewDocker, refresh: true},
+	"docker/c":      {render: (*daemon).viewContainer, refresh: true},
+	"docker/c/logs": {render: (*daemon).viewContainerLogs, refresh: true, adminOnly: true},
+	"svc":           {render: (*daemon).viewServices, refresh: true},
+	"svc/u":         {render: (*daemon).viewUnit, refresh: true},
+	"svc/u/logs":    {render: (*daemon).viewUnitLogs, refresh: true, adminOnly: true},
+	"updates":       {render: (*daemon).viewUpdates, refresh: true, slow: true},
+	"backup":        {render: (*daemon).viewBackup, refresh: true, slow: true},
+	"bans":          {render: (*daemon).viewBans, refresh: true},
+	"help":          {render: (*daemon).viewHelp},
 }
 
 // parsePath splits a path into its route key and segment parameters.
@@ -179,7 +174,7 @@ func (d *daemon) render(ctx context.Context, path, root string, w viewer) (strin
 	if !ok {
 		return "", nil, false
 	}
-	req := viewReq{path: path, params: params, chat: w.chat, logs: d.canSeeLogs(w.chat, w.user)}
+	req := viewReq{path: path, params: params, logs: d.canSeeLogs(w.chat, w.user)}
 	var v view
 	if rt.adminOnly && !req.logs {
 		v = view{text: "⊘ Only admins can read logs here."}

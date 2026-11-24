@@ -102,31 +102,31 @@ func (d *daemon) viewStats(ctx context.Context, r viewReq) view {
 // ── Top ────────────────────────────────────────────────────
 
 type procRow struct {
-	PID, Comm string
-	CPU, Mem  float64
-	RSS       uint64 // KiB
+	Comm string
+	CPU  float64
+	RSS  uint64 // KiB
 }
 
-// parsePS parses `ps -eo pid,comm,%cpu,%mem,rss --no-headers`.
+// parsePS parses `ps -eo comm,%cpu,rss --no-headers`; a command name may
+// hold spaces.
 func parsePS(out string) []procRow {
 	var rows []procRow
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
-		if len(f) < 5 {
+		if len(f) < 3 {
 			continue
 		}
 		n := len(f)
-		cpu, err1 := strconv.ParseFloat(f[n-3], 64)
-		mem, err2 := strconv.ParseFloat(f[n-2], 64)
-		rss, err3 := strconv.ParseUint(f[n-1], 10, 64)
-		if err1 != nil || err2 != nil || err3 != nil {
+		cpu, err1 := strconv.ParseFloat(f[n-2], 64)
+		rss, err2 := strconv.ParseUint(f[n-1], 10, 64)
+		if err1 != nil || err2 != nil {
 			continue
 		}
-		comm := strings.Join(f[1:n-3], " ")
+		comm := strings.Join(f[:n-2], " ")
 		if comm == "ps" {
 			continue
 		}
-		rows = append(rows, procRow{PID: f[0], Comm: comm, CPU: cpu, Mem: mem, RSS: rss})
+		rows = append(rows, procRow{Comm: comm, CPU: cpu, RSS: rss})
 	}
 	return rows
 }
@@ -146,7 +146,7 @@ func procTable(rows []procRow) []string {
 func (d *daemon) viewTop(ctx context.Context, r viewReq) view {
 	parts := []string{title("≡", "Top")}
 	for _, t := range []struct{ title, sort string }{{"by CPU", "-%cpu"}, {"by memory", "-rss"}} {
-		out, err := runCmd(ctx, "ps", "-eo", "pid,comm,%cpu,%mem,rss", "--sort="+t.sort, "--no-headers")
+		out, err := runCmd(ctx, "ps", "-eo", "comm,%cpu,rss", "--sort="+t.sort, "--no-headers")
 		if err != nil {
 			parts = append(parts, "", "▲ "+esc(shortErr(err)))
 			break

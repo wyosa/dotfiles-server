@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,7 +17,7 @@ import (
 	"time"
 )
 
-// Paths are variables so tests can point them at fixtures.
+// System paths, variables so tests can point them at fixtures.
 var (
 	procUptime         = "/proc/uptime"
 	procLoadavg        = "/proc/loadavg"
@@ -37,13 +36,38 @@ func runCmd(ctx context.Context, name string, args ...string) (string, error) {
 	return runCmdTimeout(ctx, cmdTimeout, name, args...)
 }
 
+// maxCmdOutput bounds what a command may hand back: logs can carry huge
+// lines (a container logging request bodies); only their end is shown.
+const maxCmdOutput = 8 << 20
+
+// tailBuffer keeps the last max bytes written to it.
+type tailBuffer struct {
+	buf []byte
+	max int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) >= t.max {
+		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
+		return n, nil
+	}
+	if over := len(t.buf) + len(p) - t.max; over > 0 {
+		t.buf = t.buf[:copy(t.buf, t.buf[over:])]
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+func (t *tailBuffer) String() string { return string(t.buf) }
+
 // runCmdTimeout runs a command (never through a shell) and returns its stdout.
 func runCmdTimeout(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var stdout, stderr bytes.Buffer
+	stdout, stderr := &tailBuffer{max: maxCmdOutput}, &tailBuffer{max: 64 << 10}
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if i := strings.IndexByte(msg, '\n'); i >= 0 {
@@ -61,11 +85,13 @@ func runCmdTimeout(ctx context.Context, timeout time.Duration, name string, args
 func runCmdCombined(ctx context.Context, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, cmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	if err != nil {
-		return string(out), fmt.Errorf("%s: %w", name, err)
+	out := &tailBuffer{max: maxCmdOutput}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout, cmd.Stderr = out, out // the same writer: one goroutine writes
+	if err := cmd.Run(); err != nil {
+		return out.String(), fmt.Errorf("%s: %w", name, err)
 	}
-	return string(out), nil
+	return out.String(), nil
 }
 
 func hasCommand(name string) bool {
@@ -125,7 +151,6 @@ type mountEntry struct {
 // Disk is the usage of one real filesystem.
 type Disk struct {
 	Mount   string
-	Device  string
 	Total   uint64
 	Used    uint64
 	Avail   uint64

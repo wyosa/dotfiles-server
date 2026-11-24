@@ -117,7 +117,7 @@ func TestLoadConfigNewKeys(t *testing.T) {
 		t.Errorf("values: %+v", cfg)
 	}
 
-	for _, off := range []string{"0", "off"} {
+	for _, off := range []string{"0", "off", "0s", "0h"} {
 		cfg, err = loadConfigFrom("/nonexistent/config.env", envFrom(map[string]string{"ALERT_BACKUP_AGE": off}))
 		if err != nil || cfg.BackupAge != 0 {
 			t.Errorf("ALERT_BACKUP_AGE=%s: %v, %s", off, err, cfg.BackupAge)
@@ -134,6 +134,8 @@ func TestLoadConfigNewKeysInvalid(t *testing.T) {
 		{"ALERT_BACKUP_AGE": "soon"},
 		{"ALERT_DOTFILES_UPDATES": "sometimes"},
 		{"DFS_REPO": "dotfiles-server"},
+		{"TG_ADMINS": "0"}, // messages without a sender come from user 0
+		{"TG_ADMINS": "7,-5"},
 	} {
 		if _, err := loadConfigFrom("/nonexistent/config.env", envFrom(env)); err == nil {
 			t.Errorf("%v: expected error", env)

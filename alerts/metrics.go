@@ -303,7 +303,7 @@ func (d *daemon) metricsLoop(ctx context.Context) {
 	logErr(rotateMetrics(d.cfg.MetricsDir, time.Now()))
 	lastRotate := time.Now()
 
-	ticker := time.NewTicker(d.cfg.MetricsInterval)
+	ticker := time.NewTicker(time.Minute) // the 1h chart has a point a minute
 	defer ticker.Stop()
 	for {
 		select {
@@ -380,7 +380,7 @@ type seriesStats struct {
 	DiskFirst               float64 // disk of the oldest sample: growth over the range
 	CPUAvg, CPUMax          float64
 	MemAvg, MemMax          float64
-	DiskAvg, DiskMax        float64 // root filesystem, % used
+	DiskMax                 float64 // root filesystem, % used
 	NetAvg, NetMax          float64 // rx+tx, bytes/s
 }
 
@@ -419,7 +419,7 @@ func loadSeries(dir string, spec rangeSpec, now time.Time) Series {
 	buckets := make([]acc, spec.Points)
 	st := &s.Stats
 	step := int64(spec.Step / time.Second)
-	diskSamples, diskT, firstT := 0, int64(0), int64(math.MaxInt64)
+	diskT, firstT := int64(0), int64(math.MaxInt64)
 
 	for day := start.UTC().Truncate(24 * time.Hour); day.Before(end); day = day.Add(24 * time.Hour) {
 		data, err := os.ReadFile(metricsFile(dir, day))
@@ -450,8 +450,6 @@ func loadSeries(dir string, spec rangeSpec, now time.Time) Series {
 			if smp.Disk > 0 {
 				b.disk += smp.Disk
 				b.diskN++
-				diskSamples++
-				st.DiskAvg += smp.Disk
 				st.DiskMax = math.Max(st.DiskMax, smp.Disk)
 				if smp.T >= diskT {
 					diskT, st.DiskNow = smp.T, smp.Disk
@@ -465,9 +463,6 @@ func loadSeries(dir string, spec rangeSpec, now time.Time) Series {
 	if st.Samples > 0 {
 		n := float64(st.Samples)
 		st.CPUAvg, st.MemAvg, st.NetAvg = st.CPUAvg/n, st.MemAvg/n, st.NetAvg/n
-	}
-	if diskSamples > 0 {
-		st.DiskAvg /= float64(diskSamples)
 	}
 	s.CPU = make([]float64, spec.Points)
 	s.Mem = make([]float64, spec.Points)

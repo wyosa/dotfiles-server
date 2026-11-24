@@ -204,8 +204,8 @@ func (d *daemon) monitorLoop(ctx context.Context) {
 	}
 	d.pingAlive(ctx)
 	checks := d.checks()
-	if len(checks) == 0 && d.pinger == nil {
-		return
+	if len(checks) == 0 && d.pinger == nil && !d.cfg.SSHLogin && !d.cfg.OOM {
+		return // nothing to check, ping or resend
 	}
 	var state alertState
 	if len(checks) > 0 {
@@ -214,6 +214,8 @@ func (d *daemon) monitorLoop(ctx context.Context) {
 	ticker := time.NewTicker(d.cfg.Interval)
 	defer ticker.Stop()
 	for {
+		// Queued alerts (SSH logins, OOM kills that failed to send) go first.
+		d.flushPendingAlerts(ctx)
 		if len(checks) > 0 {
 			state = d.runChecks(ctx, checks, state)
 		}
@@ -228,9 +230,7 @@ func (d *daemon) monitorLoop(ctx context.Context) {
 
 // runChecks runs every check once and sends one message with all changes.
 // If sending fails, the old state is kept so the changes are sent next time.
-// Queued alerts (e.g. SSH logins that failed to send) go out first.
 func (d *daemon) runChecks(ctx context.Context, checks []check, st alertState) alertState {
-	d.flushPendingAlerts(ctx)
 	results := make([]checkResult, 0, len(checks))
 	for _, c := range checks {
 		out, err := c.run(ctx, st.active)
@@ -242,9 +242,9 @@ func (d *daemon) runChecks(ctx context.Context, checks []check, st alertState) a
 	}
 	alerts, resolved, next := diffState(st, results)
 	if items := alertItems(alerts, resolved); len(items) > 0 {
-		if err := d.postAlert(ctx, items...); err != nil {
+		if _, err := d.postAlert(ctx, items...); err != nil {
 			log.Printf("send alerts: %v", err)
-			return st
+			return st // all again next round: problems are kept as one state
 		}
 	}
 	d.saveAlertState(next)
@@ -324,11 +324,13 @@ func (d *daemon) flushPendingAlerts(ctx context.Context) {
 	if len(items) == 0 {
 		return
 	}
-	if err := d.postAlert(ctx, items...); err != nil {
+	sent, err := d.postAlert(ctx, items...)
+	if err != nil {
 		log.Printf("send queued alerts: %v", err)
-		return
 	}
-	d.store.update(func(bs *botState) { bs.PendingAlerts = withoutSent(bs.PendingAlerts, items) })
+	if sent > 0 {
+		d.store.update(func(bs *botState) { bs.PendingAlerts = withoutSent(bs.PendingAlerts, items[:sent]) })
+	}
 }
 
 // withoutSent removes the sent items from the front of the queue. While they
@@ -421,11 +423,12 @@ func (d *daemon) sendStartup(ctx context.Context) {
 	d.store.read(func(st *botState) { prev = st.Alive })
 	up, _ := readUptime()
 	now := time.Now()
-	msg := startupMessage(prev, currentBootID(), now, up)
-	d.store.update(func(st *botState) { st.Alive = alive{Boot: currentBootID(), Last: now.Unix()} })
+	boot := currentBootID()
+	msg := startupMessage(prev, boot, now, up)
+	d.store.update(func(st *botState) { st.Alive = alive{Boot: boot, Last: now.Unix()} })
 	delay := 5 * time.Second
 	for {
-		err := d.postAlert(ctx, msg)
+		_, err := d.postAlert(ctx, msg)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
@@ -482,7 +485,7 @@ func inodeLevel(pct, threshold int) int {
 	return 0
 }
 
-// levelProblems keeps a problem while its level is above 0 or, once
+// levelProblem keeps a problem while its level is above 0 or, once
 // reported, until usage drops below threshold-5 (level 0 then).
 func levelProblem(key string, level, pct, threshold int, active map[string]Problem, make func(level int) Problem) (Problem, bool) {
 	_, was := active[key]

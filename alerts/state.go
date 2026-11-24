@@ -46,6 +46,7 @@ type panelState struct {
 	ChatType string `json:"chat_type"`
 	Reset    int64  `json:"reset,omitempty"`   // unix seconds: go back to the menu
 	Version  int64  `json:"version,omitempty"` // bumped by every tap (races with the reset)
+	User     int64  `json:"user,omitempty"`    // who tapped last: a redraw shows them their view
 }
 
 // savedProblem is an active alert kept across restarts.
@@ -74,7 +75,7 @@ type botState struct {
 
 	Alerts        map[string]savedProblem `json:"alerts,omitempty"`         // active problems
 	BootID        string                  `json:"boot_id,omitempty"`        // boot the alerts belong to
-	PendingAlerts []string                `json:"pending_alerts,omitempty"` // SSH logins not sent yet
+	PendingAlerts []string                `json:"pending_alerts,omitempty"` // alerts not sent yet (SSH logins, OOM kills)
 	JournalCursor string                  `json:"journal_cursor,omitempty"`
 	KernelCursor  string                  `json:"kernel_cursor,omitempty"`
 	Alive         alive                   `json:"alive,omitempty"`
@@ -108,11 +109,6 @@ func loadStore(dir string) *store {
 	}
 	if s.st.Panels == nil {
 		s.st.Panels = map[string]*panelState{}
-	}
-	for _, t := range s.st.Messages {
-		if t.Sent == 0 {
-			t.Sent = time.Now().Unix() // older state: forget kept entries in 48 h
-		}
 	}
 	return s
 }
@@ -301,7 +297,7 @@ func (s *store) panelsToReset(now time.Time) map[int64]panelState {
 // deletion deadline to the daemon.
 func spoolAlert(stateDir string, t tracked) error {
 	dir := filepath.Join(stateDir, spoolDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, _ := json.Marshal(t)
@@ -312,8 +308,9 @@ func spoolAlert(stateDir string, t tracked) error {
 	return os.Rename(name+".tmp", name)
 }
 
-// importSpool moves spooled alerts into the schedule.
-func (s *store) importSpool(stateDir string) {
+// importSpool moves spooled alerts of chat into the schedule. A spooled file
+// only ever holds an alert's id and deadline: nothing else is taken from it.
+func (s *store) importSpool(stateDir string, chat int64) {
 	dir := filepath.Join(stateDir, spoolDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -327,8 +324,8 @@ func (s *store) importSpool(stateDir string) {
 		data, err := os.ReadFile(name)
 		_ = os.Remove(name)
 		var t tracked
-		if err == nil && json.Unmarshal(data, &t) == nil && t.ID != 0 {
-			s.track(t)
+		if err == nil && json.Unmarshal(data, &t) == nil && t.ID != 0 && t.Chat == chat {
+			s.track(tracked{Chat: chat, ID: t.ID, Kind: kindAlert, Deadline: t.Deadline})
 		}
 	}
 }

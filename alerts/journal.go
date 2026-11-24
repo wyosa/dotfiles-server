@@ -194,7 +194,7 @@ func readLines(r io.Reader, maxLine int, line func([]byte), skip func()) error {
 
 // sendOrQueue posts an alert now, or queues it for the monitor to retry.
 func (d *daemon) sendOrQueue(ctx context.Context, item string) {
-	if err := d.postAlert(ctx, item); err != nil {
+	if _, err := d.postAlert(ctx, item); err != nil {
 		log.Printf("send alert: %v (queued)", err)
 		d.queueAlert(item)
 	}
@@ -202,11 +202,10 @@ func (d *daemon) sendOrQueue(ctx context.Context, item string) {
 
 // ── SSH logins ─────────────────────────────────────────────
 
-// OpenSSH 9.8+ (Debian 13) logs authentication as sshd-session.
-var acceptedRe = regexp.MustCompile(`^Accepted (\S+) for (\S+) from (\S+) port (\d+)`)
+var acceptedRe = regexp.MustCompile(`^Accepted (\S+) for (\S+) from (\S+) port \d+`)
 
 type sshLogin struct {
-	Method, User, IP, Port string
+	Method, User, IP string
 }
 
 func parseAccepted(line string) (sshLogin, bool) {
@@ -214,7 +213,7 @@ func parseAccepted(line string) (sshLogin, bool) {
 	if m == nil {
 		return sshLogin{}, false
 	}
-	return sshLogin{Method: m[1], User: m[2], IP: m[3], Port: m[4]}, true
+	return sshLogin{Method: m[1], User: m[2], IP: m[3]}, true
 }
 
 func (l sshLogin) message() string {
@@ -222,8 +221,8 @@ func (l sshLogin) message() string {
 }
 
 // sshLoginFilters: _UID=0 keeps only sshd itself, not `logger -t sshd
-// "Accepted …"` from a user. Same-field matches are ORed, different fields
-// ANDed.
+// "Accepted …"` from a user; OpenSSH 9.8+ (Debian 13) logs authentication
+// as sshd-session. Same-field matches are ORed, different fields ANDed.
 var sshLoginFilters = []string{"SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session", "_UID=0"}
 
 // watchSSH reports successful SSH logins.

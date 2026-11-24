@@ -31,8 +31,8 @@ Usage:
 Commands:
   run               run the daemon: alerts, SSH logins, bot commands
   send [TEXT...]    send TEXT (or stdin) to the chat; -html sends raw Telegram HTML
-  event KIND [k=v]  send a formatted alert from a hook: ban, backup-failed
-                    (see server-alerts event -h)
+  event KIND [k=v]  send a formatted alert from a hook: ban, backup-failed,
+                    auto-reboot (see server-alerts event -h)
   whoami            check TG_BOT_TOKEN and print the bot's @username
   chats             list chats that wrote to the bot (to find TG_CHAT_ID);
                     -code CODE: only chats that sent a message containing CODE

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -36,7 +37,7 @@ var (
 	backupPoll     = 10 * time.Second
 	backupWatchMax = 3 * time.Hour
 
-	unitRe      = regexp.MustCompile(`^[A-Za-z0-9@._:\-]+$`)
+	unitRe      = regexp.MustCompile(`^[A-Za-z0-9@._:\\-]+$`) // \ for systemd escapes (\x2d)
 	containerRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 )
 
@@ -348,7 +349,7 @@ func (d *daemon) confirmView(a action, nonce, extra string) (string, *InlineKeyb
 	if detail != "" {
 		text += "\n" + detail
 	}
-	text += "\n\n<i>expires in 2 min</i>"
+	text += fmt.Sprintf("\n\n<i>expires in %d min</i>", int(confirmTTL/time.Minute))
 	return text, keyboard([]InlineButton{button("✓ Confirm", "ok:"+nonce), button("✕ Cancel", "no:"+nonce)})
 }
 
@@ -381,7 +382,7 @@ func (d *daemon) requestAction(ctx context.Context, cq *CallbackQuery, a action)
 		return
 	}
 	// Keep the message (and the panel's view) while the confirmation is open.
-	d.noteInteraction(chat, cq.Message.MessageID, ret, expires.Unix())
+	d.noteInteraction(viewer{chat: chat, user: cq.From.ID}, cq.Message.MessageID, ret, expires.Unix())
 	d.answer(ctx, cq, "", false)
 }
 
@@ -396,12 +397,12 @@ func (d *daemon) typedAction(ctx context.Context, chat Chat, userID int64, a act
 	}
 	nonce, expires := d.pending.add(a, userID, "", time.Now())
 	text, kb := d.confirmView(a, nonce, extra)
-	d.sendTemp(ctx, chat, "", "", text, kb, expires.Unix())
+	d.sendTemp(ctx, chat, "", text, kb, expires.Unix())
 }
 
 // sendNotice sends a standalone note with ✕ Close.
 func (d *daemon) sendNotice(ctx context.Context, chat Chat, text string) {
-	d.sendTemp(ctx, chat, "", "", text, closeKeyboard("✕ Close"), 0)
+	d.sendTemp(ctx, chat, "", text, closeKeyboard("✕ Close"), 0)
 }
 
 // resolveAction handles ✓ Confirm / ✕ Cancel. A confirmed action runs in its
@@ -468,7 +469,7 @@ func (d *daemon) backTo(ctx context.Context, v viewer, id int64, path string) {
 
 // execute runs a confirmed action and returns its result (empty head: none).
 func (d *daemon) execute(ctx context.Context, a action) result {
-	fail := func(head string, err error) result {
+	failed := func(head string, err error) result {
 		return result{head: "✗ <b>" + head + "</b>", detail: esc(shortErr(err))}
 	}
 	switch a.kind {
@@ -477,24 +478,22 @@ func (d *daemon) execute(ctx context.Context, a action) result {
 		d.postResult(ctx, result{head: "↯ <b>Rebooting</b>", detail: "back in a minute or two"})
 		// systemctl, not /sbin/reboot: molly-guard wraps the latter.
 		if _, err := runCmdTimeout(ctx, 30*time.Second, "systemctl", "reboot"); err != nil {
-			return fail("Reboot failed", err)
+			return failed("Reboot failed", err)
 		}
 		return result{}
 
 	case actRestartUnit:
-		if a.arg == "server-alerts" || a.arg == "server-alerts.service" {
+		if a.arg == "server-alerts.service" {
 			if _, err := runCmd(ctx, "systemctl", "restart", "--no-block", a.arg); err != nil {
-				return fail("Restart failed", err)
+				return failed("Restart failed", err)
 			}
 			return result{head: "↻ <b>server-alerts</b> restarting", detail: "back in a few seconds"}
 		}
-		_, err := runCmdTimeout(ctx, 3*time.Minute, "systemctl", "restart", a.arg)
-		state, _ := runCmd(ctx, "systemctl", "is-active", a.arg)
-		state = strings.TrimSpace(state)
-		if err != nil {
+		if _, err := runCmdTimeout(ctx, 3*time.Minute, "systemctl", "restart", a.arg); err != nil {
 			return result{head: "✗ <b>" + esc(a.arg) + "</b> failed to restart", detail: esc(shortErr(err))}
 		}
-		return result{head: "✓ <b>" + esc(a.arg) + "</b> restarted", detail: "now " + esc(state)}
+		state, _ := runCmd(ctx, "systemctl", "is-active", a.arg)
+		return result{head: "✓ <b>" + esc(a.arg) + "</b> restarted", detail: "now " + esc(strings.TrimSpace(state))}
 
 	case actRestartContainer:
 		if _, err := runCmdTimeout(ctx, 3*time.Minute, "docker", "restart", a.arg); err != nil {
@@ -504,7 +503,7 @@ func (d *daemon) execute(ctx context.Context, a action) result {
 
 	case actUpdates:
 		if _, err := runCmd(ctx, "systemctl", "start", "--no-block", updatesUnit); err != nil {
-			return fail("Updates did not start", err)
+			return failed("Updates did not start", err)
 		}
 		return result{head: "↓ <b>Installing security updates</b>", detail: "report follows"}
 
@@ -514,7 +513,7 @@ func (d *daemon) execute(ctx context.Context, a action) result {
 	case actUnban:
 		out, err := runCmd(ctx, "fail2ban-client", "set", "sshd", "unbanip", a.arg)
 		if err != nil {
-			return fail("Unban failed", err)
+			return failed("Unban failed", err)
 		}
 		if strings.TrimSpace(out) == "0" {
 			return result{head: "○ <b>" + esc(a.arg) + "</b> was not banned", detail: "sshd jail"}
@@ -661,8 +660,14 @@ func (d *daemon) watchBackup(ctx context.Context, w backupWatch) {
 			return
 		}
 		r := result{head: "✗ <b>Backup failed</b>", detail: esc(props["Result"]) + " after " + took}
-		if logs, _ := runCmd(ctx, "journalctl", "-u", backupUnit, "-n", "15", "--no-pager", "-o", "cat"); strings.TrimSpace(logs) != "" {
-			r.extra = "<pre>" + esc(tailToFit(strings.TrimSpace(logs), 2500)) + "</pre>"
+		// The result goes to the whole chat: logs only in a private one (in a
+		// group only admins may read them: /logs server-backup).
+		if d.cfg.ChatID > 0 {
+			if logs, _ := runCmd(ctx, "journalctl", "-u", backupUnit, "-n", "15", "--no-pager", "-o", "cat"); strings.TrimSpace(logs) != "" {
+				r.extra = "<pre>" + esc(tailToFit(strings.TrimSpace(logs), 2500)) + "</pre>"
+			}
+		} else {
+			r.extra = "<code>/logs server-backup</code>"
 		}
 		finish(r)
 		return

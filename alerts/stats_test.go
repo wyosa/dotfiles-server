@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// chartLineMax is the widest chart line: scale, axis, data.
+const chartLineMax = chartLabel + 1 + chartWidth
+
 // fullSeries has data in every bucket with extreme values.
 func fullSeries(spec rangeSpec) Series {
 	s := Series{Spec: spec}
@@ -16,7 +19,7 @@ func fullSeries(spec rangeSpec) Series {
 		s.Net = append(s.Net, float64(i)*1e7)
 		s.Disk = append(s.Disk, 60+float64(i%9))
 	}
-	s.Stats = seriesStats{Samples: 10080, CPUAvg: 55.55, CPUMax: 100, MemAvg: 99.99, MemMax: 100, DiskNow: 67, DiskAvg: 66.6, DiskMax: 68, NetAvg: 123456789.4, NetMax: 9876543210}
+	s.Stats = seriesStats{Samples: 10080, CPUAvg: 55.55, CPUMax: 100, MemAvg: 99.99, MemMax: 100, DiskNow: 67, DiskMax: 68, NetAvg: 123456789.4, NetMax: 9876543210}
 	return s
 }
 

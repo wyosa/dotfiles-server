@@ -137,7 +137,7 @@ func allMessages(t *testing.T) map[string]string {
 		"oom one":       oomText([]oomKill{{Name: "nginx", PID: "1234", RSS: 1288 << 20}}),
 		"oom many":      oomText([]oomKill{{Name: "nginx", PID: "1"}, {Name: "php-fpm", PID: "2"}, {Name: "a", PID: "3"}, {Name: "b", PID: "4"}, {Name: "c", PID: "5"}, {Name: "d", PID: "6"}, {Name: "e", PID: "7"}}),
 		"disk gone":     alert("○", "Disk no longer mounted", "/mnt/backup"),
-		"ssh login":     sshLogin{Method: "publickey", User: "deploy", IP: "203.0.113.7", Port: "51234"}.message(),
+		"ssh login":     sshLogin{Method: "publickey", User: "deploy", IP: "203.0.113.7"}.message(),
 	} {
 		msgs["alert "+name] = alertText(item)
 	}

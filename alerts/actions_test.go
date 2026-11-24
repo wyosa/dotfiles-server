@@ -114,8 +114,8 @@ func TestIsAdmin(t *testing.T) {
 }
 
 func TestParsers(t *testing.T) {
-	ps := parsePS("  101 dockerd  12.5  2.1  86000\n  202 Web Content 3.0 1.0 2048\n 303 ps 0.0 0.0 100\nbad line\n")
-	want := []procRow{{PID: "101", Comm: "dockerd", CPU: 12.5, Mem: 2.1, RSS: 86000}, {PID: "202", Comm: "Web Content", CPU: 3, Mem: 1, RSS: 2048}}
+	ps := parsePS("dockerd  12.5  86000\nWeb Content 3.0 2048\nps 0.0 100\nbad line\n")
+	want := []procRow{{Comm: "dockerd", CPU: 12.5, RSS: 86000}, {Comm: "Web Content", CPU: 3, RSS: 2048}}
 	if !reflect.DeepEqual(ps, want) {
 		t.Errorf("parsePS = %+v", ps)
 	}

@@ -80,9 +80,8 @@ type apiResponse struct {
 }
 
 type User struct {
-	ID        int64  `json:"id"`
-	FirstName string `json:"first_name"`
-	Username  string `json:"username"`
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
 }
 
 type Chat struct {
